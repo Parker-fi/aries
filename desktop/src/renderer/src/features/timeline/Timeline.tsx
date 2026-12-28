@@ -38,6 +38,7 @@ import {
 } from '@/store/app'
 import { useSettings } from '@/store/settings'
 import { ImageViewer, PictureHover } from '../conversation/Attachments'
+import { type SettledBatchEntry, SettledSubagentBatchCard } from '../conversation/dock'
 import { ReplyActions, TimelineActionsContext, UserActions } from '../conversation/MessageActions'
 import { deliver, sentOf, useConversation } from '../conversation/store'
 import {
@@ -96,10 +97,16 @@ import {
 import { ToolGlyph, ToolRow } from './ToolRow'
 import './timeline.css'
 import { WorkingMark } from '@/features/shell/Mark'
-import { indexUnifiedChildren, templateIncludesRole, workerOrigin, workerRoleKey } from '@aries/core/subagents'
+import {
+  indexUnifiedChildren,
+  nativeOrigin,
+  templateIncludesRole,
+  workerOrigin,
+  workerRoleKey,
+} from '@aries/core/subagents'
 import { Mark } from '../composer/marks'
 import { ChildDisplayTitle, ChildOriginBadge, ChildOriginMark } from '../orchestration/ChildOrigin'
-import { openWorkerView } from '../orchestration/store'
+import { openSubagentView, openWorkerView } from '../orchestration/store'
 
 export function segments(text: string): ({ text: string } | { chip: string })[] {
   const out: ({ text: string } | { chip: string })[] = []
@@ -396,7 +403,7 @@ const OrchestrationDeliveryRow = memo(function OrchestrationDeliveryRow({
   )
 })
 
-function OrchestrationRunRow({
+function SettledOrchestrationBatchRow({
   agentId,
   items,
   row,
@@ -405,7 +412,182 @@ function OrchestrationRunRow({
   items: Item[]
   row: Extract<Row, { kind: 'orch' }>
 }) {
+  const showCompleted = useSettings((s) => s.showCompletedSubtasks)
   const summary = useMemo(() => summarizeOrchRun(items, row.start, row.end), [items, row.start, row.end])
+  const parentProvider = useApp((s) => s.agents[agentId]?.provider)
+  const children = useApp(useShallow((s) => supervisedWorkersOf(s.agents, agentId)))
+  const directAgents = useApp(
+    useShallow((s) => summary.workers.map((w) => (w.workerId ? s.agents[w.workerId] : undefined))),
+  )
+  const providers = useApp((s) => s.providers)
+  const subs = useConversation((s) => s.subagents[agentId])
+  const seqMap = useMemo(() => indexUnifiedChildren(children, subs ?? []), [children, subs])
+  if (!showCompleted) return null
+
+  const entries: SettledBatchEntry[] = summary.workers.map((w, idx) => {
+    const liveAgent = resolveDeliveredWorker(w, children, directAgents[idx])
+    const targetId = liveAgent?.id
+    const rawStatus = w.status || w.workerState?.phase || 'completed'
+    const status: SettledBatchEntry['status'] =
+      rawStatus === 'failed' || rawStatus === 'interrupted' || rawStatus === 'canceled' ? rawStatus : 'completed'
+    const modelText = w.model ? cleanModelId(w.model) : liveAgent?.model ? cleanModelId(liveAgent.model) : undefined
+    const origin = workerOrigin(
+      {
+        provider: w.provider || liveAgent?.provider || '',
+        lineage: liveAgent?.lineage ?? (w.role ? { role: w.role } : undefined),
+      },
+      parentProvider,
+    )
+    const roleKey = workerRoleKey(liveAgent?.lineage?.role ?? w.role)
+    const seq = targetId ? seqMap.get(`worker:${targetId}`) : undefined
+    const provId = w.provider || liveAgent?.provider || ''
+    const provName = providers.find((p) => p.id === provId)?.label ?? provId
+    const nameCtx = {
+      ...(seq !== undefined ? { seq } : {}),
+      roleKey,
+      rawTitle: w.label,
+      providerLabel: provName,
+      modelLabel: modelText,
+    }
+    const diff = liveAgent?.lineage?.diffStat ?? w.diffStat
+    const errorText =
+      status === 'interrupted' || status === 'failed'
+        ? w.error ||
+          liveAgent?.workerState?.interruption?.message ||
+          w.workerState?.interruption?.message ||
+          (liveAgent ? workerExecutionReason(liveAgent) : undefined)
+        : undefined
+    return {
+      key: `${w.workerId || w.label}-${idx}`,
+      status,
+      title: w.label || provName || t('Sub-agent'),
+      titleNode: <ChildDisplayTitle ctx={nameCtx} />,
+      originNode: <ChildOriginMark origin={origin} provider={provId} size={13} />,
+      avatarNode: <ChildOriginMark origin={origin} provider={provId} size={11.5} />,
+      detail: errorText,
+      additions: diff?.additions,
+      deletions: diff?.deletions,
+      onOpen: targetId ? () => openWorkerView(agentId, targetId) : undefined,
+    }
+  })
+
+  return (
+    <SettledSubagentBatchCard
+      agentId={agentId}
+      foldId={row.id}
+      open={row.open}
+      entries={entries}
+      testId="orchestration-run-row"
+    />
+  )
+}
+
+function NativeSubagentBatchRow({
+  agentId,
+  items,
+  row,
+}: {
+  agentId: string
+  items: Item[]
+  row: Extract<Row, { kind: 'subagents' }>
+}) {
+  const showCompleted = useSettings((s) => s.showCompletedSubtasks)
+  const parentProvider = useApp((s) => s.agents[agentId]?.provider)
+  const children = useApp(useShallow((s) => supervisedWorkersOf(s.agents, agentId)))
+  const subs = useConversation((s) => s.subagents[agentId])
+  const providers = useApp((s) => s.providers)
+  const seqMap = useMemo(() => indexUnifiedChildren(children, subs ?? []), [children, subs])
+  if (!showCompleted) return null
+  const provName = providers.find((p) => p.id === parentProvider)?.label ?? parentProvider ?? ''
+  const allSubs = subs ?? []
+  const seenSubIds = new Set<string>()
+
+  const entries: SettledBatchEntry[] = []
+  for (const idx of row.indices) {
+    const it = items[idx]
+    if (!it || it.kind !== 'tool') continue
+    const rawSubId = typeof it.detail.subagentId === 'string' ? it.detail.subagentId : undefined
+    const prefix = it.callId ? `${it.callId}:` : ''
+    let matches = allSubs.filter(
+      (s) =>
+        (rawSubId && s.id === rawSubId) || (it.callId && (s.id === it.callId || (prefix && s.id.startsWith(prefix)))),
+    )
+    if (!matches.length && it.summary) {
+      const byTitle = allSubs.find((s) => !seenSubIds.has(s.id) && s.title === it.summary)
+      if (byTitle) matches = [byTitle]
+    }
+    if (matches.length > 0) {
+      for (const matched of matches) {
+        if (seenSubIds.has(matched.id)) continue
+        seenSubIds.add(matched.id)
+        const status: SettledBatchEntry['status'] =
+          matched.status === 'failed' ? 'failed' : matched.status === 'canceled' ? 'canceled' : 'completed'
+        const rawTitle = matched.title || it.summary || it.name || t('Sub-agent')
+        const seq = seqMap.get(`native:${matched.id}`)
+        const nameCtx = {
+          ...(seq !== undefined ? { seq } : {}),
+          roleKey: 'Native' as const,
+          rawTitle,
+          providerLabel: provName,
+          modelLabel: matched.model,
+        }
+        entries.push({
+          key: matched.id,
+          status,
+          title: rawTitle,
+          titleNode: <ChildDisplayTitle ctx={nameCtx} />,
+          originNode: <ChildOriginMark origin={nativeOrigin(matched)} provider={parentProvider} size={13} />,
+          avatarNode: <ChildOriginMark origin={nativeOrigin(matched)} provider={parentProvider} size={11.5} />,
+          detail: matched.subtitle || undefined,
+          onOpen: () => openSubagentView(agentId, matched.id),
+        })
+      }
+      continue
+    }
+    const status: SettledBatchEntry['status'] =
+      it.status === 'failed' ? 'failed' : it.status === 'canceled' ? 'canceled' : 'completed'
+    const rawTitle = it.summary || it.name || t('Sub-agent')
+    const nameCtx = {
+      roleKey: 'Native' as const,
+      rawTitle,
+      providerLabel: provName,
+    }
+    entries.push({
+      key: it.callId || `sub-${idx}`,
+      status,
+      title: rawTitle,
+      titleNode: <ChildDisplayTitle ctx={nameCtx} />,
+      originNode: <ChildOriginMark origin={nativeOrigin({})} provider={parentProvider} size={13} />,
+      avatarNode: <ChildOriginMark origin={nativeOrigin({})} provider={parentProvider} size={11.5} />,
+    })
+  }
+
+  return (
+    <SettledSubagentBatchCard
+      agentId={agentId}
+      foldId={row.id}
+      open={row.open}
+      entries={entries}
+      testId="native-subagent-batch-row"
+    />
+  )
+}
+
+function OrchestrationRunRow({
+  agentId,
+  items,
+  row,
+  dockedSubagents = false,
+}: {
+  agentId: string
+  items: Item[]
+  row: Extract<Row, { kind: 'orch' }>
+  dockedSubagents?: boolean
+}) {
+  const summary = useMemo(() => summarizeOrchRun(items, row.start, row.end), [items, row.start, row.end])
+  if (dockedSubagents && !row.live) {
+    return <SettledOrchestrationBatchRow agentId={agentId} items={items} row={row} />
+  }
   const namedPhases = summary.phases.filter((p) => p.label).length
   const parts: string[] = []
   if (namedPhases > 1) parts.push(tf(namedPhases === 1 ? '{} phase' : '{} phases', namedPhases))
@@ -644,6 +826,7 @@ function AssistantRow({
   turnMeta,
   turnDuration,
   live,
+  dockedSubagents,
 }: {
   item: Extract<Item, { kind: 'assistant' }>
   items: Item[]
@@ -653,6 +836,7 @@ function AssistantRow({
   turnMeta?: TurnMeta
   turnDuration: TurnDurationPlacement
   live?: Agent
+  dockedSubagents?: boolean
 }) {
   const me = useRef<HTMLDivElement>(null)
   const pieces = useMemo(() => (streaming ? [] : quotePieces(item.text)), [streaming, item.text])
@@ -683,7 +867,7 @@ function AssistantRow({
       {turnEnd ? (
         <div className="mt-0.5 flex min-h-7 items-center gap-1.5 select-none" data-find-skip="">
           {live ? (
-            <LiveRow agent={live} items={items} inline placement={turnDuration} />
+            <LiveRow agent={live} items={items} inline placement={turnDuration} dockedSubagents={dockedSubagents} />
           ) : (
             <>
               {leftPersistent && settledMeta && (
@@ -912,6 +1096,7 @@ interface RowProps {
   running: boolean
   cwd: string
   readOnly: boolean
+  dockedSubagents?: boolean
   turnDuration: TurnDurationPlacement
   inlineLive: boolean
   isLast: boolean
@@ -924,6 +1109,7 @@ export function areRowPropsEqual(prev: RowProps, next: RowProps): boolean {
     prev.agentId !== next.agentId ||
     prev.cwd !== next.cwd ||
     prev.readOnly !== next.readOnly ||
+    prev.dockedSubagents !== next.dockedSubagents ||
     prev.turnDuration !== next.turnDuration
   ) {
     return false
@@ -974,6 +1160,15 @@ export function areRowPropsEqual(prev: RowProps, next: RowProps): boolean {
         prev.row.workerCount === n.workerCount &&
         prev.row.problemCount === n.problemCount &&
         sameSlice(prev.items, next.items, prev.row.start, prev.row.end)
+      )
+    }
+    case 'subagents': {
+      const n = next.row as Extract<Row, { kind: 'subagents' }>
+      return (
+        prev.row.id === n.id &&
+        prev.row.open === n.open &&
+        prev.row.indices.length === n.indices.length &&
+        prev.row.indices.every((idx, k) => idx === n.indices[k] && prev.items[idx] === next.items[idx])
       )
     }
     case 'changes':
@@ -1053,6 +1248,7 @@ const RowView = memo(function RowView({
   running,
   cwd,
   readOnly,
+  dockedSubagents,
   turnDuration,
   inlineLive,
   isLast,
@@ -1073,7 +1269,9 @@ const RowView = memo(function RowView({
       )
     }
     case 'live':
-      return agent ? <LiveRow agent={agent} items={items} placement={turnDuration} /> : null
+      return agent ? (
+        <LiveRow agent={agent} items={items} placement={turnDuration} dockedSubagents={dockedSubagents} />
+      ) : null
     case 'thought':
       return <ThinkingLine agentId={agentId} id={row.id} open={row.open} live={row.live} />
     case 'turn-meta':
@@ -1090,7 +1288,9 @@ const RowView = memo(function RowView({
     case 'work':
       return row.group.live ? null : <WorkLine agentId={agentId} items={items} group={row.group} />
     case 'orch':
-      return <OrchestrationRunRow agentId={agentId} items={items} row={row} />
+      return <OrchestrationRunRow agentId={agentId} items={items} row={row} dockedSubagents={dockedSubagents} />
+    case 'subagents':
+      return <NativeSubagentBatchRow agentId={agentId} items={items} row={row} />
     case 'group':
       return <GroupLine agentId={agentId} items={items} group={row.group} />
     case 'changes':
@@ -1127,6 +1327,7 @@ const RowView = memo(function RowView({
           turnMeta={row.turnMeta}
           turnDuration={turnDuration}
           live={inlineLive && agent ? agent : undefined}
+          dockedSubagents={dockedSubagents}
         />
       )
     }
@@ -1254,6 +1455,8 @@ export function isRowBeforeSplit(row: Row, splitAt: number): boolean {
     case 'made':
     case 'artifacts':
       return row.end <= splitAt
+    case 'subagents':
+      return row.indices.length > 0 && row.indices[row.indices.length - 1] < splitAt
     case 'turn-meta':
       return !row.meta.live && row.meta.end <= splitAt
     case 'group':
@@ -1271,8 +1474,18 @@ export function Timeline(props: {
   onFarFromEnd?: (far: boolean) => void
   readOnly?: boolean
   dockedTodos?: boolean
+  dockedSubagents?: boolean
 }) {
-  const { agentId, running, footer, scrollRef, onFarFromEnd, readOnly = false, dockedTodos = false } = props
+  const {
+    agentId,
+    running,
+    footer,
+    scrollRef,
+    onFarFromEnd,
+    readOnly = false,
+    dockedTodos = false,
+    dockedSubagents = false,
+  } = props
   const hasTimelineProp = 'timeline' in props
   const storeTimeline = useApp((s) => (hasTimelineProp ? undefined : s.timelines[agentId]))
   const timeline = hasTimelineProp ? props.timeline : storeTimeline
@@ -1340,7 +1553,7 @@ export function Timeline(props: {
   }
 
   const { rows, inlineLiveIndex } = useMemo(() => {
-    const list = foldAs(items, running, folds, display, { dockedTodos, turnDuration, settling })
+    const list = foldAs(items, running, folds, display, { dockedTodos, dockedSubagents, turnDuration, settling })
     const tail = list[list.length - 1]
     const inlineIdx =
       running && !readOnly && tail?.kind === 'item' && tail.turnEnd && items[tail.index]?.kind === 'assistant'
@@ -1348,7 +1561,7 @@ export function Timeline(props: {
         : undefined
     if (running && !readOnly && inlineIdx === undefined) list.push({ kind: 'live' })
     return { rows: list, inlineLiveIndex: inlineIdx }
-  }, [items, running, settling, folds, display, turnDuration, readOnly, dockedTodos])
+  }, [items, running, settling, folds, display, turnDuration, readOnly, dockedTodos, dockedSubagents])
 
   useEffect(() => () => stick.current?.cancel(), [])
 
@@ -1515,6 +1728,7 @@ export function Timeline(props: {
                 running={running}
                 cwd={cwd}
                 readOnly={readOnly}
+                dockedSubagents={dockedSubagents}
                 turnDuration={turnDuration}
                 inlineLive={row.kind === 'item' && row.index === inlineLiveIndex}
                 isLast={row.kind === 'item' && row.index === items.length - 1}
