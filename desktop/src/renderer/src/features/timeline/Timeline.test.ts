@@ -88,6 +88,28 @@ describe('Timeline areRowPropsEqual', () => {
       const mutated = [u0, assistantItem('changed'), u2, a3v2]
       expect(areRowPropsEqual(baseProps(row, items1), baseProps(row, mutated))).toBe(false)
     }
+
+    const subRow: Row = {
+      kind: 'subagents',
+      id: 'sub:0',
+      start: 0,
+      end: 2,
+      deliveries: [],
+      orchToolIndices: [],
+      nativeToolIndices: [1],
+      open: false,
+    }
+    expect(areRowPropsEqual(baseProps(subRow, items1), baseProps(subRow, items2))).toBe(true)
+    expect(
+      areRowPropsEqual(
+        { ...baseProps(subRow, items1), activeChildKeys: new Set(['native:s1']) },
+        { ...baseProps(subRow, items1), activeChildKeys: new Set() },
+      ),
+    ).toBe(false)
+    expect(areRowPropsEqual(baseProps(subRow, items1), baseProps({ ...subRow, open: true }, items1))).toBe(false)
+    expect(areRowPropsEqual(baseProps(subRow, items1), baseProps({ ...subRow, orchToolIndices: [0] }, items1))).toBe(
+      false,
+    )
   })
 })
 
@@ -159,6 +181,36 @@ describe('Timeline settled prefix and title lookup helpers', () => {
     ).toBe(true)
     expect(isRowBeforeSplit({ kind: 'made', start: 0, end: 4, id: 'm0' }, 4)).toBe(true)
     expect(isRowBeforeSplit({ kind: 'made', start: 4, end: 6, id: 'm1' }, 4)).toBe(false)
+    expect(
+      isRowBeforeSplit(
+        {
+          kind: 'subagents',
+          id: 'sub:0',
+          start: 1,
+          end: 4,
+          deliveries: [],
+          orchToolIndices: [1],
+          nativeToolIndices: [2],
+          open: false,
+        },
+        4,
+      ),
+    ).toBe(true)
+    expect(
+      isRowBeforeSplit(
+        {
+          kind: 'subagents',
+          id: 'sub:4',
+          start: 5,
+          end: 7,
+          deliveries: [],
+          orchToolIndices: [],
+          nativeToolIndices: [5],
+          open: false,
+        },
+        4,
+      ),
+    ).toBe(false)
     expect(isRowBeforeSplit({ kind: 'live' }, 4)).toBe(false)
   })
 
@@ -280,6 +332,8 @@ describe('describeOrchestrationTool', () => {
       detail: {
         type: 'shell',
         command: 'aries-service delegate --to codex --label "Review pass" "Audit"',
+        orchActions: ['delegate'],
+        orchMeta: { provider: 'codex', label: 'Review pass' },
       },
     }
     expect(describeOrchestrationTool(shellDelegate, providers, undefined, translate, format)).toEqual({
@@ -297,10 +351,81 @@ describe('describeOrchestrationTool', () => {
       detailType: 'shell',
       status: 'completed',
       summary: 'aries worker apply w-55',
-      detail: { type: 'shell', command: 'aries worker apply w-55' },
+      detail: {
+        type: 'shell',
+        command: 'aries worker apply w-55',
+        orchActions: ['apply'],
+        orchMeta: { workerId: 'w-55' },
+      },
     }
     expect(orchestrationToolWorkerId(shellApply)).toBe('w-55')
     expect(describeOrchestrationTool(shellApply, providers, undefined, translate, format).label).toBe('Apply changes')
+
+    const multiWait: Extract<Item, { kind: 'tool' }> = {
+      kind: 'tool',
+      callId: 'c5',
+      name: 'Bash',
+      detailType: 'shell',
+      status: 'completed',
+      summary: 'aries worker wait w1 w2',
+      detail: {
+        type: 'shell',
+        command: 'aries worker wait w1 w2',
+        orchActions: ['wait'],
+        orchWorkers: [
+          { workerId: 'w1', label: 'A', provider: 'codex', phase: 'completed', sourceAction: 'wait', hasOutcome: true },
+          {
+            workerId: 'w2',
+            label: 'B',
+            provider: 'claude',
+            phase: 'completed',
+            sourceAction: 'wait',
+            hasOutcome: true,
+          },
+        ],
+      },
+    }
+    expect(orchestrationToolWorkerId(multiWait)).toBeUndefined()
+    expect(describeOrchestrationTool(multiWait, providers, undefined, translate, format)).toEqual({
+      action: 'wait',
+      label: 'Waiting for sub-agents',
+      summary: '2 workers',
+      providerId: undefined,
+      workerId: undefined,
+    })
+
+    const peerThenWait: Extract<Item, { kind: 'tool' }> = {
+      kind: 'tool',
+      callId: 'c6',
+      name: 'Bash',
+      detailType: 'shell',
+      status: 'completed',
+      summary: 'aries worker send peer-1 --json "hi" && aries worker wait w1',
+      detail: {
+        type: 'shell',
+        command: 'aries worker send peer-1 --json "hi" && aries worker wait w1',
+        output: '{"workerId":"peer-1","peer":true,"delivery":"dispatched"}\n[completed] Build (codex) · w1\n',
+        orchActions: ['send', 'wait'],
+        orchWorkers: [
+          {
+            workerId: 'w1',
+            label: 'Build',
+            provider: 'codex',
+            phase: 'completed',
+            sourceAction: 'wait',
+            hasOutcome: true,
+          },
+        ],
+      },
+    }
+    expect(orchestrationToolWorkerId(peerThenWait)).toBe('w1')
+    expect(describeOrchestrationTool(peerThenWait, providers, undefined, translate, format)).toEqual({
+      action: 'wait',
+      label: 'Waiting for sub-agents',
+      summary: 'Build',
+      providerId: 'codex',
+      workerId: 'w1',
+    })
   })
 
   it('infers action and worker details for legacy Antigravity MCP calls and wrapped inputs', () => {

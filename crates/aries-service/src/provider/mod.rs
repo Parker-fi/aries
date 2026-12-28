@@ -1725,9 +1725,10 @@ pub(crate) fn tool(
     call: &str,
     name: &str,
     status: &str,
-    detail: Value,
+    mut detail: Value,
     error: Option<&str>,
 ) -> Value {
+    crate::orchestration::brief::enrich_tool_detail(name, status, &mut detail);
     let detail = diff::normalize_tool_detail(detail);
     json!({"type":"tool_call","callId":call,"name":name,"status":status,"detail":detail,"error":error})
 }

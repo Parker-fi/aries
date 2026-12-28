@@ -69,13 +69,13 @@ const OUTPUT_ENDS: usize = 400;
 /// `detail.outputCut` the bytes there were. The whole call is asked for when
 /// it is opened ([`Timeline::call`]), so one with no id is left as it is.
 fn brief(item: &Value) -> Value {
-    let whole = || item.clone();
+    let mut item = crate::orchestration::brief::enrich_item(item);
     if item["type"] != "tool_call" || item["callId"].as_str().is_none_or(str::is_empty) {
-        return whole();
+        return item;
     }
     let said;
     let output = match &item["detail"]["output"] {
-        Value::Null => return whole(),
+        Value::Null => return item,
         Value::String(text) => text.as_str(),
         other => {
             said = other.to_string();
@@ -83,14 +83,13 @@ fn brief(item: &Value) -> Value {
         }
     };
     if output.len() <= OUTPUT {
-        return whole();
+        return item;
     }
     let place = |at: Option<(usize, char)>, none| at.map_or(none, |(at, _)| at);
     let head = place(output.char_indices().nth(OUTPUT_ENDS), output.len());
     let tail = place(output.char_indices().nth_back(OUTPUT_ENDS - 1), 0).max(head);
     let cut = format!("{}\n…\n{}", &output[..head], &output[tail..]);
     let bytes = output.len();
-    let mut item = whole();
     item["detail"]["output"] = json!(cut);
     item["detail"]["outputCut"] = json!(bytes);
     item
@@ -778,6 +777,15 @@ impl Timeline {
             .map(|row| {
                 let mut item = row.item.clone();
                 item["status"] = json!(status);
+                if item["type"] == "tool_call" {
+                    let name = item["name"].as_str().unwrap_or_default().to_owned();
+                    crate::orchestration::brief::re_enrich_tool_detail_with_raw(
+                        &name,
+                        status,
+                        &mut item["detail"],
+                        &Value::Null,
+                    );
+                }
                 item
             })
             .collect()
@@ -866,7 +874,7 @@ impl Timeline {
                 let item = if short {
                     brief(&row.item)
                 } else {
-                    row.item.clone()
+                    crate::orchestration::brief::enrich_item(&row.item)
                 };
                 json!({"item":item,"seqStart":row.start,"seqEnd":row.end})
             })
@@ -1229,5 +1237,358 @@ mod tests {
         assert!(done["runningTool"].is_null());
         assert_eq!(done["lastTool"]["name"], "shell");
         assert_eq!(done["hasAssistantText"], true);
+    }
+
+    #[test]
+    fn brief_attaches_compact_orch_workers_while_cutting_long_output() {
+        let payload = serde_json::to_string(&json!({
+            "completed": [{
+                "workerId": "w-brief-1",
+                "label": "Audit",
+                "provider": "codex",
+                "status": "idle",
+                "phase": "completed",
+                "lastReply": "x".repeat(3000)
+            }]
+        }))
+        .unwrap();
+        assert!(payload.len() > OUTPUT);
+
+        let item = json!({
+            "type": "tool_call",
+            "callId": "call-brief-1",
+            "name": "aries_orch.aries_orch",
+            "status": "completed",
+            "detail": {
+                "type": "unknown",
+                "input": {"action": "wait"},
+                "output": {"content": [{"type": "text", "text": payload}]}
+            }
+        });
+        let briefed = brief(&item);
+        assert!(briefed["detail"]["outputCut"].as_u64().unwrap() > OUTPUT as u64);
+        assert!(
+            briefed["detail"]["output"]
+                .as_str()
+                .unwrap()
+                .contains("\n…\n")
+        );
+        assert_eq!(
+            briefed["detail"]["orchWorkers"],
+            json!([{
+                "workerId": "w-brief-1",
+                "label": "Audit",
+                "provider": "codex",
+                "status": "idle",
+                "phase": "completed",
+                "sourceAction": "wait",
+                "hasOutcome": true
+            }])
+        );
+
+        let err_item = json!({
+            "type": "tool_call",
+            "callId": "call-brief-err",
+            "name": "aries_orch.aries_orch",
+            "status": "completed",
+            "detail": {
+                "type": "unknown",
+                "input": {"action": "wait"},
+                "output": {
+                    "isError": true,
+                    "content": [{"type": "text", "text": "boom ".repeat(600)}]
+                }
+            }
+        });
+        let err_briefed = brief(&err_item);
+        assert!(err_briefed["detail"]["outputCut"].as_u64().unwrap() > OUTPUT as u64);
+        assert_eq!(err_briefed["detail"]["outputIsError"], json!(true));
+        assert!(err_briefed["detail"].get("orchWorkers").is_none());
+
+        let failed_item = json!({
+            "type": "tool_call",
+            "callId": "call-brief-failed",
+            "name": "aries_orch.aries_orch",
+            "status": "failed",
+            "detail": {
+                "type": "unknown",
+                "input": {"action": "wait"},
+                "output": {"content": [{"type": "text", "text": payload}]}
+            }
+        });
+        let failed_briefed = brief(&failed_item);
+        assert!(failed_briefed["detail"]["outputCut"].as_u64().unwrap() > OUTPUT as u64);
+        assert!(failed_briefed["detail"].get("orchWorkers").is_none());
+
+        let huge_item = crate::provider::tool(
+            "call-brief-60k",
+            "aries_orch.aries_orch",
+            "completed",
+            json!({
+                "type": "unknown",
+                "input": {"action": "wait"},
+                "output": {
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string(&json!({
+                            "completed": [
+                                {
+                                    "workerId": "w-60k-1",
+                                    "label": "Huge worker",
+                                    "provider": "codex",
+                                    "status": "idle",
+                                    "phase": "completed",
+                                    "lastReply": "z".repeat(crate::provider::diff::KEPT + 10_000)
+                                },
+                                {
+                                    "workerId": "w-60k-2",
+                                    "label": "Trailing worker",
+                                    "provider": "claude",
+                                    "status": "idle",
+                                    "phase": "completed",
+                                    "lastReply": "ok"
+                                }
+                            ]
+                        })).unwrap()
+                    }]
+                }
+            }),
+            None,
+        );
+        let huge_briefed = brief(&huge_item);
+        assert!(huge_briefed["detail"]["outputCut"].as_u64().unwrap() > OUTPUT as u64);
+        assert_eq!(
+            huge_briefed["detail"]["orchWorkers"],
+            json!([
+                {
+                    "workerId": "w-60k-1",
+                    "label": "Huge worker",
+                    "provider": "codex",
+                    "status": "idle",
+                    "phase": "completed",
+                    "sourceAction": "wait",
+                    "hasOutcome": true
+                },
+                {
+                    "workerId": "w-60k-2",
+                    "label": "Trailing worker",
+                    "provider": "claude",
+                    "status": "idle",
+                    "phase": "completed",
+                    "sourceAction": "wait",
+                    "hasOutcome": true
+                }
+            ])
+        );
+
+        let plain = json!({
+            "type": "tool_call",
+            "callId": "call-brief-2",
+            "name": "shell",
+            "status": "completed",
+            "detail": {
+                "type": "shell",
+                "command": "echo hi",
+                "output": "y".repeat(3000)
+            }
+        });
+        let plain_briefed = brief(&plain);
+        assert!(plain_briefed["detail"]["outputCut"].as_u64().unwrap() > OUTPUT as u64);
+        assert!(plain_briefed["detail"].get("orchWorkers").is_none());
+
+        let peer_output = serde_json::to_string(&json!({
+            "workerId": "conv-peer-1",
+            "peer": true,
+            "delivery": "dispatched",
+            "pendingInbox": [{"workerId": "w-sibling", "summary": "p".repeat(2500)}]
+        }))
+        .unwrap();
+        assert!(peer_output.len() > OUTPUT);
+        let peer_item = json!({
+            "type": "tool_call",
+            "callId": "call-brief-peer",
+            "name": "aries_orch.aries_orch",
+            "status": "completed",
+            "detail": {
+                "type": "unknown",
+                "input": {"action": "send", "workerId": "conv-peer-1"},
+                "output": {"content": [{"type": "text", "text": peer_output}]}
+            }
+        });
+        let peer_briefed = brief(&peer_item);
+        assert!(peer_briefed["detail"]["outputCut"].as_u64().unwrap() > OUTPUT as u64);
+        assert_eq!(peer_briefed["detail"]["peer"], json!(true));
+        assert!(peer_briefed["detail"].get("orchWorkers").is_none());
+
+        let cat_fixture = json!({
+            "type": "tool_call",
+            "callId": "call-cat-fixture",
+            "name": "shell",
+            "status": "completed",
+            "detail": {
+                "type": "shell",
+                "command": "cat fixture.json",
+                "output": serde_json::to_string(&json!({
+                    "isError": true,
+                    "peer": true,
+                    "body": "x".repeat(2500)
+                })).unwrap()
+            }
+        });
+        let cat_briefed = brief(&cat_fixture);
+        assert!(cat_briefed["detail"]["outputCut"].as_u64().unwrap() > OUTPUT as u64);
+        assert!(cat_briefed["detail"].get("outputIsError").is_none());
+        assert!(cat_briefed["detail"].get("peer").is_none());
+        assert!(cat_briefed["detail"].get("orchWorkers").is_none());
+
+        let peer_json = serde_json::to_string_pretty(&json!({
+            "workerId": "peer-1",
+            "peer": true,
+            "delivery": "dispatched"
+        }))
+        .unwrap();
+        let peer_then_wait_2k = format!(
+            "{peer_json}\n[completed] Build (codex) · w1\n{}\n",
+            "build log line ".repeat(200)
+        );
+        assert!(peer_then_wait_2k.len() > OUTPUT);
+        let peer_wait_item_2k = json!({
+            "type": "tool_call",
+            "callId": "call-peer-wait-2k",
+            "name": "shell",
+            "status": "completed",
+            "detail": {
+                "type": "shell",
+                "command": "aries worker send peer-1 --json \"hi\" && aries worker wait w1",
+                "output": peer_then_wait_2k
+            }
+        });
+        let briefed_2k = brief(&peer_wait_item_2k);
+        assert!(briefed_2k["detail"]["outputCut"].as_u64().unwrap() > OUTPUT as u64);
+        assert_ne!(briefed_2k["detail"].get("peer"), Some(&json!(true)));
+        assert_eq!(
+            briefed_2k["detail"]["orchWorkers"],
+            json!([{
+                "workerId": "w1",
+                "label": "Build",
+                "provider": "codex",
+                "phase": "completed",
+                "sourceAction": "wait",
+                "hasOutcome": true
+            }])
+        );
+
+        let peer_then_wait_60k = format!(
+            "{peer_json}\n[completed] Build (codex) · w1\n{}\n",
+            "b".repeat(crate::provider::diff::KEPT + 10_000)
+        );
+        let peer_wait_tool_60k = crate::provider::tool(
+            "call-peer-wait-60k",
+            "shell",
+            "completed",
+            json!({
+                "type": "shell",
+                "command": "aries worker send peer-1 --json \"hi\" && aries worker wait w1",
+                "output": peer_then_wait_60k
+            }),
+            None,
+        );
+        assert_ne!(peer_wait_tool_60k["detail"].get("peer"), Some(&json!(true)));
+        let briefed_60k = brief(&peer_wait_tool_60k);
+        assert!(briefed_60k["detail"]["outputCut"].as_u64().unwrap() > OUTPUT as u64);
+        assert_ne!(briefed_60k["detail"].get("peer"), Some(&json!(true)));
+        assert_eq!(
+            briefed_60k["detail"]["orchWorkers"],
+            json!([{
+                "workerId": "w1",
+                "label": "Build",
+                "provider": "codex",
+                "phase": "completed",
+                "sourceAction": "wait",
+                "hasOutcome": true
+            }])
+        );
+
+        let single_peer_shell_output = serde_json::to_string_pretty(&json!({
+            "workerId": "peer-1",
+            "peer": true,
+            "delivery": "dispatched",
+            "pendingInbox": [{"summary": "p".repeat(2500)}]
+        }))
+        .unwrap();
+        let single_peer_shell = json!({
+            "type": "tool_call",
+            "callId": "call-single-peer-shell",
+            "name": "shell",
+            "status": "completed",
+            "detail": {
+                "type": "shell",
+                "command": "aries worker send peer-1 --json \"hi\"",
+                "output": format!("{single_peer_shell_output}\n")
+            }
+        });
+        let single_peer_briefed = brief(&single_peer_shell);
+        assert_eq!(single_peer_briefed["detail"]["peer"], json!(true));
+        assert!(single_peer_briefed["detail"].get("orchWorkers").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = timeline(&dir);
+        log.push(&json!({
+            "type": "tool_call",
+            "callId": "legacy-short",
+            "name": "aries_orch",
+            "status": "completed",
+            "detail": {
+                "type": "unknown",
+                "input": {"action": "delegate", "to": "codex"},
+                "output": "{\"workerId\":\"w-leg-1\",\"isolation\":\"worktree\"}"
+            }
+        }));
+        log.push(&json!({
+            "type": "tool_call",
+            "callId": "legacy-long",
+            "name": "shell",
+            "status": "completed",
+            "detail": {
+                "type": "shell",
+                "command": "aries worker wait w-leg-2",
+                "output": format!("[completed] Task (codex) · w-leg-2\n{}\n", "d".repeat(2500))
+            }
+        }));
+        for req in [json!({"brief": true}), json!({"brief": false})] {
+            let page = log.page("e", &req);
+            let e0 = &page["entries"][0]["item"]["detail"];
+            let e1 = &page["entries"][1]["item"]["detail"];
+            assert_eq!(e0["orchActions"], json!(["delegate"]));
+            assert_eq!(e0["orchWorkers"][0]["workerId"], json!("w-leg-1"));
+            assert_eq!(e1["orchActions"], json!(["wait"]));
+            assert_eq!(e1["orchWorkers"][0]["workerId"], json!("w-leg-2"));
+            if req["brief"] == true {
+                assert!(e1["outputCut"].as_u64().unwrap() > OUTPUT as u64);
+            } else {
+                assert!(e1.get("outputCut").is_none());
+            }
+        }
+
+        let running_wait = crate::provider::tool(
+            "c-cancel-wait",
+            "shell",
+            "running",
+            json!({"type": "shell", "command": "aries worker wait w-cancel"}),
+            None,
+        );
+        assert_eq!(
+            running_wait["detail"]["orchWorkers"][0]["workerId"],
+            json!("w-cancel")
+        );
+        log.push(&running_wait);
+        let canceled = log.unfinished("canceled");
+        let canceled_wait = canceled
+            .iter()
+            .find(|i| i["callId"] == "c-cancel-wait")
+            .unwrap();
+        assert_eq!(canceled_wait["status"], "canceled");
+        assert_eq!(canceled_wait["detail"]["orchActions"], json!(["wait"]));
+        assert!(canceled_wait["detail"].get("orchWorkers").is_none());
     }
 }
