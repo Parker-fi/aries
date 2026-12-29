@@ -3,6 +3,7 @@ import type { Project } from '@aries/core/model'
 import { t, tf } from '@/i18n'
 import { client, failed, notify, onConnected, onServiceEvent, useApp } from '@/store/app'
 import { type Installs, installsListed, installTold } from '@aries/core/installs'
+import { onAnotherComputer, useHosts } from '../hosts/store'
 import { type Diagnostic, parseDiagnostic } from './records'
 
 type Json = Record<string, unknown>
@@ -223,19 +224,7 @@ export async function signOut(provider: string): Promise<void> {
 
 function onThisMac(): boolean {
   const conn = useApp.getState().conn
-  return conn.status === 'open' && !!window.aries?.settings && localHost
-}
-let localHost = true
-if (typeof window !== 'undefined' && window.aries?.hosts) {
-  const check = () =>
-    void window.aries.hosts
-      .state()
-      .then((st) => {
-        localHost = !st.current || st.spaces.some((x) => x.id === st.current)
-      })
-      .catch(() => {})
-  check()
-  window.aries.hosts.onEvent((e) => e.type === 'hosts' && check())
+  return conn.status === 'open' && !!window.aries?.settings && !onAnotherComputer(useHosts.getState().state)
 }
 export const isThisMac = (): boolean => onThisMac()
 
@@ -247,6 +236,16 @@ function bumpAgentUpdateGen(path: string): number {
   agentUpdateGen.set(path, next)
   return next
 }
+
+function clearAgentUpdates(): void {
+  for (const path of agentUpdateGen.keys()) bumpAgentUpdateGen(path)
+  checkingAgentUpdates.clear()
+  if (Object.keys(usePages.getState().agentUpdates).length) set({ agentUpdates: {} })
+}
+
+useHosts.subscribe((s, before) => {
+  if (onAnotherComputer(s.state) && !onAnotherComputer(before.state)) clearAgentUpdates()
+})
 
 export async function loadAgentUpdate(path: string, force = false): Promise<void> {
   if (!onThisMac()) return
@@ -263,16 +262,16 @@ export async function loadAgentUpdate(path: string, force = false): Promise<void
     }))
   }
   try {
-    const a = await window.aries.settings.agentCli(path)
+    const a = await client.request('provider.cli.inspect.request', { path }, 40_000)
     if (agentUpdateGen.get(path) !== gen || usePages.getState().agentUpdates[path]?.updating) return
     set((st) => ({
       agentUpdates: {
         ...st.agentUpdates,
         [path]: {
           ...(st.agentUpdates[path] ?? { updating: false }),
-          command: a.command,
-          install: !!a.install,
-          latest: a.latest,
+          command: typeof a.command === 'string' ? a.command : null,
+          install: typeof a.install === 'object' && a.install !== null,
+          latest: typeof a.latest === 'string' ? a.latest : null,
         },
       },
     }))
@@ -283,6 +282,7 @@ export async function loadAgentUpdate(path: string, force = false): Promise<void
 }
 
 export async function updateAgent(path: string, providers: string[]): Promise<void> {
+  if (!onThisMac()) return
   const now = usePages.getState().agentUpdates[path]
   if (!now?.install || now.updating) return
   bumpAgentUpdateGen(path)
@@ -292,7 +292,11 @@ export async function updateAgent(path: string, providers: string[]): Promise<vo
   put({ updating: true, error: undefined })
   let r: { ok: true } | { ok: false; error: string }
   try {
-    r = await window.aries.settings.updateAgent(path)
+    const res = await client.request('provider.cli.update.request', { path }, 610_000)
+    r =
+      res.ok === true
+        ? { ok: true }
+        : { ok: false, error: typeof res.error === 'string' && res.error ? res.error : 'Update failed' }
   } catch (error) {
     r = { ok: false, error: error instanceof Error ? error.message : String(error) }
   }

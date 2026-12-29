@@ -18,6 +18,7 @@ import {
 } from '@/store/app'
 import { isMainWindow } from '@/lib/window'
 import { share } from '@/store/share'
+import { onAnotherComputer, useHosts } from '../hosts/store'
 import {
   backgroundOf,
   type BackgroundItem,
@@ -1070,17 +1071,35 @@ export async function loadSubTimeline(parentId: string, id: string, quiet = fals
 let looking: ReturnType<typeof setInterval> | null = null
 
 export function watchElsewhere(): () => void {
+  let seq = 0
+  const clear = () => {
+    seq += 1
+    if (get().elsewhere.length) set({ elsewhere: [] })
+  }
   const look = () => {
     if (typeof document !== 'undefined' && document.hidden) return
-    const ours = Object.values(useApp.getState().agents).some((a) => a.provider.startsWith('claude') && a.sessionId)
-    if (!ours || !window.aries?.claudeBackgroundSessions) return
-    window.aries
-      .claudeBackgroundSessions()
-      .then((list) => {
+    const { conn, agents } = useApp.getState()
+    if (conn.status !== 'open' || onAnotherComputer(useHosts.getState().state)) {
+      clear()
+      return
+    }
+    const ours = Object.values(agents).some((a) => a.provider.startsWith('claude') && a.sessionId)
+    if (!ours) {
+      clear()
+      return
+    }
+    const asked = ++seq
+    client
+      .request('provider.claude.background.list.request', {})
+      .then((res) => {
+        if (seq !== asked) return
+        const list = Array.isArray(res.sessions) ? res.sessions.filter((s): s is string => typeof s === 'string') : []
         const now = get().elsewhere
         if (list.length !== now.length || list.some((s, i) => s !== now[i])) set({ elsewhere: list })
       })
-      .catch(() => {})
+      .catch(() => {
+        if (seq === asked && get().elsewhere.length) set({ elsewhere: [] })
+      })
   }
   const start = () => {
     if (looking || (typeof document !== 'undefined' && document.hidden)) return
@@ -1099,17 +1118,31 @@ export function watchElsewhere(): () => void {
       start()
     }
   }
+  const unsubHosts = useHosts.subscribe((s, before) => {
+    if (onAnotherComputer(s.state) !== onAnotherComputer(before.state)) look()
+  })
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
   look()
   start()
   return () => {
+    seq += 1
+    unsubHosts()
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
     stop()
   }
 }
 
 export async function closeElsewhere(session: string): Promise<void> {
-  const result = await window.aries.claudeStop(session)
+  let result: { ok: true } | { ok: false; error: string }
+  try {
+    const res = await client.request('provider.claude.background.stop.request', { session })
+    result =
+      res.ok === true
+        ? { ok: true }
+        : { ok: false, error: typeof res.error === 'string' && res.error ? res.error : 'claude stop failed' }
+  } catch (error) {
+    result = { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
   if (result.ok) {
     set((s) => ({ elsewhere: s.elsewhere.filter((x) => x !== session) }))
     notify(t('Closed there: the conversation goes on here'))
