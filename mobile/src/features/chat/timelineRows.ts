@@ -13,6 +13,19 @@ export interface TimelineRowEntry {
 
 export const rowEntryKey = (entry: TimelineRowEntry): string => entry.key
 
+export function toolSubagentIds(tool: Extract<Item, { kind: 'tool' }>): string[] {
+  const raw = tool.detail.subagentIds
+  if (!Array.isArray(raw)) return []
+  const ids: string[] = []
+  for (const id of raw) {
+    if (typeof id === 'string') {
+      const trimmed = id.trim()
+      if (trimmed && !ids.includes(trimmed)) ids.push(trimmed)
+    }
+  }
+  return ids
+}
+
 function sameRow(a: Row, b: Row): boolean {
   if (a.kind === 'live' || b.kind === 'live') return false
   if (a === b) return true
@@ -33,18 +46,13 @@ function sameRow(a: Row, b: Row): boolean {
       const nb = b as Extract<Row, { kind: 'group' | 'work' }>
       const pg = a.group
       const ng = nb.group
-      return pg.id === ng.id && pg.start === ng.start && pg.end === ng.end && pg.live === ng.live && pg.open === ng.open
-    }
-    case 'orch': {
-      const nb = b as Extract<Row, { kind: 'orch' }>
       return (
-        a.id === nb.id &&
-        a.start === nb.start &&
-        a.end === nb.end &&
-        a.live === nb.live &&
-        a.open === nb.open &&
-        a.workerCount === nb.workerCount &&
-        a.problemCount === nb.problemCount
+        pg.id === ng.id &&
+        pg.start === ng.start &&
+        pg.end === ng.end &&
+        pg.live === ng.live &&
+        pg.open === ng.open &&
+        pg.dockedSubagents === ng.dockedSubagents
       )
     }
     case 'subagents': {
@@ -88,7 +96,6 @@ function rowSliceUnchanged(row: Row, prevItems: readonly Item[], items: readonly
     case 'group':
     case 'work':
       return sameSlice(prevItems, items, row.group.start, row.group.end)
-    case 'orch':
     case 'changes':
     case 'made':
     case 'artifacts':
