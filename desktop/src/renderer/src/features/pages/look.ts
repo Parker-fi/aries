@@ -287,6 +287,7 @@ const SIMPLE = {
   bubbleRadius: { min: 4, max: 24 },
   tableZebra: 'bool',
   usageSummary: 'bool',
+  usageDisplayMode: { of: ['conversation', 'all'] },
   timestamps: 'bool',
   turnDuration: { of: ['bottom-left', 'bottom-right', 'top-left', 'top-right', 'off'] },
   radius: { min: 0, max: 16 },
