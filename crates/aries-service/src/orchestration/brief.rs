@@ -1,6 +1,11 @@
+mod delivery;
+mod tool_brief;
+
 use crate::shell;
+use delivery::backfill_orchestration_delivery;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use tool_brief::{build_tool_orch_brief, is_evidence};
 
 const VALUE_FLAGS: &str = "--to --route --context --attach --role --isolation --group --label --effort --timeout --mode --prompt-file --parent --path --tail --offset --home --title --kind --summary --file --fallback --require --exclude";
 const ORCH_KEYS: &str = "workerId agent completed waitingOnHuman stillRunning workers summary providers boardId isError peer";
@@ -20,20 +25,22 @@ enum TargetScope {
     Only(HashSet<String>),
 }
 
-enum StreamPiece {
+pub(super) enum StreamPiece {
     Json(Value),
     TextLine(String),
 }
 
 #[derive(Default)]
-struct OrchCallScope {
+pub(super) struct OrchCallScope {
     is_mcp: bool,
     restrict_to_actions: bool,
-    actions: Vec<&'static str>,
+    pub(super) actions: Vec<&'static str>,
     targets: HashMap<&'static str, TargetScope>,
     fallback_ids: Vec<(&'static str, String)>,
     delegate_meta: HashMap<&'static str, String>,
     display_extra: HashMap<&'static str, String>,
+    pub(super) hint_path: Option<String>,
+    pub(super) hint_summary: Option<String>,
     meta_ids: Vec<String>,
     meta_multi: bool,
 }
@@ -142,6 +149,7 @@ pub(crate) fn re_enrich_tool_detail_with_raw(
 ) {
     if let Some(obj) = detail.as_object_mut() {
         for k in [
+            "orch",
             "orchActions",
             "orchWorkers",
             "orchMeta",
@@ -163,7 +171,12 @@ pub(crate) fn enrich_tool_detail_with_raw(
     if !needs_enrich(name, detail, raw_output) {
         return;
     }
-    let has_payload = detail.get("orchWorkers").is_some()
+    let has_existing_actions = detail
+        .get("orchActions")
+        .and_then(Value::as_array)
+        .is_some();
+    let has_payload = has_existing_actions
+        || detail.get("orchWorkers").is_some()
         || detail.get("outputIsError").is_some()
         || detail.get("peer").is_some();
     let is_mcp = is_orch_mcp_shape(name, detail);
@@ -173,48 +186,73 @@ pub(crate) fn enrich_tool_detail_with_raw(
     if is_err {
         detail["outputIsError"] = json!(true);
     }
-    let Some(scope) = build_orch_scope(detail, raw_output, is_mcp) else {
-        return;
-    };
-    if !scope.actions.is_empty() {
-        detail["orchActions"] = json!(scope.actions);
-    }
-    if is_err {
+    let scope = build_orch_scope(detail, raw_output, is_mcp);
+    if scope.is_none() && !has_existing_actions {
         return;
     }
-    if !has_payload && is_peer_output_for(&scope, raw_output) {
-        detail["peer"] = json!(true);
-        return;
-    }
-    if detail["peer"] != true
-        && let Some(meta) = scope.shell_display_meta()
+    if let Some(scope) = scope.as_ref()
+        && !has_existing_actions
     {
-        detail["orchMeta"] = meta;
+        if !scope.actions.is_empty() {
+            detail["orchActions"] = json!(scope.actions);
+        }
+        if !is_err {
+            if !has_payload && is_peer_output_for(scope, raw_output) {
+                detail["peer"] = json!(true);
+            } else {
+                if detail["peer"] != true
+                    && let Some(meta) = scope.shell_display_meta()
+                {
+                    detail["orchMeta"] = meta;
+                }
+                if !has_payload
+                    && status != "failed"
+                    && (!scope.restrict_to_actions || scope.actions.iter().any(|a| is_evidence(a)))
+                {
+                    let workers = extract_workers(scope, status, raw_output);
+                    if !workers.is_empty() {
+                        detail["orchWorkers"] = Value::Array(workers);
+                    }
+                }
+            }
+        }
     }
-    if has_payload
-        || status == "failed"
-        || (scope.restrict_to_actions && !scope.actions.iter().any(|a| is_evidence(a)))
-    {
-        return;
-    }
-    let workers = extract_workers(&scope, status, raw_output);
-    if !workers.is_empty() {
-        detail["orchWorkers"] = Value::Array(workers);
+    let brief_is_mcp = scope.as_ref().map_or_else(
+        || is_mcp || detail["type"].as_str() != Some("shell"),
+        |s| s.is_mcp,
+    );
+    let brief = build_tool_orch_brief(status, detail, raw_output, scope.as_ref(), brief_is_mcp);
+    detail["orch"] = json!(brief);
+}
+
+pub(crate) fn normalize_timeline_item(item: &mut Value) {
+    match item["type"].as_str() {
+        Some("tool_call") => {
+            if item["detail"]["type"] == "sub_agent"
+                && matches!(item["name"].as_str(), Some("Task" | "Agent" | "Subagent"))
+                && item["detail"].get("subagentIds").is_none()
+                && let Some(call_id) = item["callId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            {
+                item["detail"]["subagentIds"] = json!([call_id]);
+            }
+            let name = item["name"].as_str().unwrap_or_default().to_owned();
+            let status = item["status"].as_str().unwrap_or_default().to_owned();
+            enrich_tool_detail(&name, &status, &mut item["detail"]);
+        }
+        Some("user_message") if item["source"].as_str() == Some("orchestration") => {
+            backfill_orchestration_delivery(item);
+        }
+        _ => {}
     }
 }
 
 pub(crate) fn enrich_item(item: &Value) -> Value {
-    let detail = &item["detail"];
-    let name = item["name"].as_str().unwrap_or_default();
-    if item["type"] != "tool_call" || !needs_enrich(name, detail, &detail["output"]) {
-        return item.clone();
-    }
     let mut out = item.clone();
-    enrich_tool_detail(
-        name,
-        item["status"].as_str().unwrap_or_default(),
-        &mut out["detail"],
-    );
+    normalize_timeline_item(&mut out);
     out
 }
 
@@ -235,8 +273,11 @@ fn needs_enrich(name: &str, detail: &Value, raw_output: &Value) -> bool {
     let Some(obj) = detail.as_object() else {
         return false;
     };
-    if obj.contains_key("orchActions") {
+    if obj.contains_key("orch") {
         return false;
+    }
+    if obj.contains_key("orchActions") {
+        return true;
     }
     if is_orch_candidate(name, detail) {
         return true;
@@ -244,7 +285,7 @@ fn needs_enrich(name: &str, detail: &Value, raw_output: &Value) -> bool {
     !obj.contains_key("outputIsError") && raw_output.is_object() && raw_output["isError"] == true
 }
 
-fn non_empty(v: &Value) -> Option<&str> {
+pub(super) fn non_empty(v: &Value) -> Option<&str> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
@@ -255,10 +296,6 @@ fn is_cli_worker_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn is_evidence(a: &str) -> bool {
-    matches!(a, "delegate" | "wait" | "send" | "read" | "apply")
-}
-
 fn canonical_action(raw: &str, op: Option<&str>) -> Option<&'static str> {
     let lower = raw.trim().to_ascii_lowercase();
     if lower == "board"
@@ -267,9 +304,22 @@ fn canonical_action(raw: &str, op: Option<&str>) -> Option<&'static str> {
     {
         return Some(found);
     }
+    if matches!(lower.as_str(), "subagents" | "subagent")
+        && let Some(op_raw) = op.map(|s| s.trim().to_ascii_lowercase())
+    {
+        let found = match op_raw.as_str() {
+            "list" => Some("subagents_list"),
+            "delete" | "cleanup" | "rm" => Some("subagents_delete"),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
     let mapped = match lower.as_str() {
         "spawn" => "delegate",
         "list" => "status",
+        "subagent" => "subagents",
         other => other,
     };
     ACTIONS.split(' ').find(|a| *a == mapped)
@@ -319,8 +369,10 @@ fn as_json_object(v: &Value) -> Option<Value> {
     }
 }
 
-fn extract_mcp_input(detail: &Value) -> Option<Value> {
-    let obj = as_json_object(&detail["input"]).or_else(|| as_json_object(&detail["arguments"]))?;
+pub(super) fn extract_mcp_input(detail: &Value) -> Option<Value> {
+    let obj = as_json_object(&detail["input"])
+        .or_else(|| as_json_object(&detail["arguments"]))
+        .or_else(|| non_empty(&detail["action"]).map(|_| detail.clone()))?;
     let wrapped = (obj.get("ServerName").is_some() || obj.get("server_name").is_some())
         && (obj.get("ToolName").is_some() || obj.get("tool_name").is_some());
     Some(if wrapped {
@@ -494,6 +546,20 @@ fn parse_shell_segment(argv: &[String], scope: &mut OrchCallScope) {
                         "--label" => scope.set_meta("label", val),
                         "--role" => scope.set_meta("role", val),
                         "--title" => scope.set_extra("title", val),
+                        "--path" => {
+                            if scope.hint_path.is_none()
+                                && let Some(v) = val.map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                scope.hint_path = Some(v.into());
+                            }
+                        }
+                        "--summary" => {
+                            if scope.hint_summary.is_none()
+                                && let Some(v) = val.map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                scope.hint_summary = Some(v.into());
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -506,7 +572,7 @@ fn parse_shell_segment(argv: &[String], scope: &mut OrchCallScope) {
     if help {
         if matches!(
             words.first().copied(),
-            Some("delegate" | "worker" | "board")
+            Some("delegate" | "worker" | "board" | "subagent" | "subagents")
         ) {
             scope.push_action("help");
         }
@@ -560,6 +626,14 @@ fn parse_shell_segment(argv: &[String], scope: &mut OrchCallScope) {
             }
         }
         ["board"] => scope.push_action("board"),
+        ["subagent" | "subagents", sub, ..] => {
+            if let Some(a) = canonical_action("subagents", Some(sub)) {
+                scope.push_action(a);
+            } else {
+                scope.push_action("subagents");
+            }
+        }
+        ["subagent" | "subagents"] => scope.push_action("subagents"),
         _ => {}
     }
 }
@@ -582,7 +656,7 @@ fn build_orch_scope(detail: &Value, raw_output: &Value, is_mcp: bool) -> Option<
     (!scope.actions.is_empty()).then_some(scope)
 }
 
-fn is_direct_json_obj(output: &Value) -> bool {
+pub(super) fn is_direct_json_obj(output: &Value) -> bool {
     output.as_object().is_some_and(|o| {
         !o.get("content").is_some_and(Value::is_array)
             && (ORCH_KEYS.split(' ').any(|k| o.contains_key(k))
@@ -590,7 +664,7 @@ fn is_direct_json_obj(output: &Value) -> bool {
     })
 }
 
-fn extract_text_output(output: &Value) -> String {
+pub(super) fn extract_text_output(output: &Value) -> String {
     match output {
         Value::String(s) => s.clone(),
         Value::Array(parts) => parts
@@ -671,7 +745,7 @@ fn looks_like_json_object_start(bytes: &[u8], brace_at: usize) -> bool {
         .is_some_and(|&b| b == b'"')
 }
 
-fn split_stream_pieces(raw: &str) -> (Vec<StreamPiece>, bool) {
+pub(super) fn split_stream_pieces(raw: &str) -> (Vec<StreamPiece>, bool) {
     let body = raw.find("\n\n[Aries Inbox").map_or(raw, |i| &raw[..i]);
     let bytes = body.as_bytes();
     let (mut pieces, mut i, mut unclosed) = (Vec::new(), 0, false);
@@ -1060,7 +1134,7 @@ fn parse_cli_line(line: &str, scope: &OrchCallScope) -> Option<Value> {
             .then(|| json!({"workerId": wid, "sourceAction": "send", "hasOutcome": false}));
     }
     if let Some(rest) = line.strip_prefix("Applied worker ") {
-        let wid = rest.trim().split_whitespace().next()?;
+        let wid = rest.split_whitespace().next()?;
         return (is_cli_worker_id(wid) && scope.allows("apply", Some(wid)))
             .then(|| json!({"workerId": wid, "sourceAction": "apply", "hasOutcome": false}));
     }
