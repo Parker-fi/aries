@@ -27,7 +27,6 @@ pub(super) fn handle(
         "fetch_agent_timeline_request" => fetch_timeline(host, request).map(Reply::Payload),
         "agent.turn_subagents.get.request" => get_turn_subagents(host, request).map(Reply::Payload),
         "agent.tool_call.get.request" => get_tool_call(host, request).map(Reply::Payload),
-        "agent.pictures.request" => fetch_pictures(host, request).map(Reply::Payload),
         "agent.rewind.request" => rewind(shared, host, request),
         "agent.fork_context.request" => fork_context(host, request).map(Reply::Payload),
         "agent.background_work.list.request" => {
@@ -135,15 +134,6 @@ fn get_tool_call(host: &mut Host, request: &Value) -> Result<Value, String> {
         .map(crate::orchestration::brief::enrich_item)
         .ok_or("That call is not in this conversation")?;
     Ok(json!({"agentId": agent, "item": item}))
-}
-
-fn fetch_pictures(host: &Host, request: &Value) -> Result<Value, String> {
-    let (agent, message) = (text(request, "agentId")?, text(request, "messageId")?);
-    let mut pictures = crate::pictures::kept(&host.home, agent, message);
-    if pictures.is_empty() {
-        pictures = host.claude_pictures(agent, message);
-    }
-    Ok(json!({"agentId": agent, "messageId": message, "pictures": pictures}))
 }
 
 fn rewind(shared: &Shared, host: &mut Host, request: &Value) -> Result<Reply, String> {

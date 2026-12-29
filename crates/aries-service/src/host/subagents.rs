@@ -231,28 +231,6 @@ impl Host {
         }
     }
 
-    pub(super) fn claude_pictures(&self, agent: &str, message: &str) -> Vec<Value> {
-        let Some(record) = self.state.agents.get(agent) else {
-            return Vec::new();
-        };
-        let (Some(session), Some(provider)) = (
-            record
-                .pointer("/persistence/sessionId")
-                .and_then(Value::as_str),
-            record["provider"].as_str(),
-        ) else {
-            return Vec::new();
-        };
-        let Ok(config) = crate::config::read(&self.home) else {
-            return Vec::new();
-        };
-        let settings = &config["providers"][provider];
-        if provider::family(provider, settings) != Some("claude") {
-            return Vec::new();
-        }
-        history::claude_pictures(settings, session, message)
-    }
-
     pub(super) fn is_subagent_dismissed(
         &self,
         agent: &str,

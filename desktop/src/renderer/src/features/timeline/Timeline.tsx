@@ -329,10 +329,11 @@ function PeerMessageRow({ item }: { item: Extract<Item, { kind: 'user' }> }) {
   )
 }
 
-function UserRow({ item, cwd, agentId }: { item: Extract<Item, { kind: 'user' }>; cwd: string; agentId: string }) {
+function UserRow({ item, agentId }: { item: Extract<Item, { kind: 'user' }>; agentId: string }) {
   const sent = useConversation(() => sentOf(item))
   const found = useTimelineUi((s) => s.pictures[picturesKey(item.messageId, item.text)])
   const providers = useApp((s) => s.providers)
+  const connected = useApp((s) => s.conn.status === 'open')
   const [shownIndex, setShownIndex] = useState<number | null>(null)
   const [notes, afterNotes] = splitNotes(item.text)
   const [quotes, rest] = splitQuotes(afterNotes)
@@ -344,10 +345,10 @@ function UserRow({ item, cwd, agentId }: { item: Extract<Item, { kind: 'user' }>
   const pictures = sent?.thumbs.length ? sent.thumbs : (found ?? [])
   const whole = sent?.images.length ? sent.images : found?.length ? found : pictures
   useEffect(() => {
-    if (!sent?.images.length && (named > 0 || item.images?.length || sent?.thumbs.length)) {
-      findPictures(cwd, agentId, item.messageId, item.text)
+    if (connected && !sent?.images.length && (named > 0 || item.images?.length || sent?.thumbs.length)) {
+      findPictures(agentId, item.messageId, item.text)
     }
-  }, [sent, named, cwd, agentId, item.messageId, item.text, item.images])
+  }, [connected, sent, named, agentId, item.messageId, item.text, item.images])
   const unnamed = pictures.slice(named)
   const unnamedNames = unnamed.map((_, i) => item.images?.[named + i] ?? `image-${named + i + 1}.png`)
   const shown = shownIndex !== null ? (whole[shownIndex] ?? pictures[shownIndex] ?? null) : null
@@ -946,7 +947,7 @@ const RowView = memo(function RowView({
       ) : item.source === 'peer' ? (
         <PeerMessageRow item={item} />
       ) : (
-        <UserRow item={item} cwd={cwd} agentId={agentId} />
+        <UserRow item={item} agentId={agentId} />
       )
     case 'assistant': {
       return (
