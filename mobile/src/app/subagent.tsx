@@ -1,6 +1,6 @@
-import { Stack, useLocalSearchParams } from 'expo-router'
+import { router, Stack, useLocalSearchParams } from 'expo-router'
 import { useCallback, useEffect, useMemo, useRef } from 'react'
-import { FlatList, Pressable, Text, View } from 'react-native'
+import { Alert, FlatList, Pressable, Text, View } from 'react-native'
 import { type Subagent } from '@aries/core/conversation'
 import { clearLiveTurnStart, foldAs } from '@aries/core/fold'
 import { cleanModelId } from '@aries/core/mentions'
@@ -9,7 +9,7 @@ import { childNameContext, formatChildName, indexUnifiedChildren, nativeAsChild 
 import type { Item } from '@aries/core/timeline'
 import { RowView } from '@/features/chat/Rows'
 import { rowEntryKey, stabilizeTimelineRows, type TimelineRowEntry } from '@/features/chat/timelineRows'
-import { loadSubTimeline, stopBackground, useChat, watchSubTimeline } from '@/features/chat/store'
+import { deleteSubagent, loadSubTimeline, stopBackground, useChat, watchSubTimeline } from '@/features/chat/store'
 import { cachedSupervisedWorkers } from '@/features/orchestration/store'
 import { useSettings, useTurnDuration } from '@/features/settings/store'
 import { useActive, useApp, useAppActive } from '@/lib/app'
@@ -131,7 +131,30 @@ export default function SubagentPage() {
                     <Text className="text-sm font-medium text-destructive">{t('Stop')}</Text>
                   </Pressable>
                 )
-              : undefined,
+              : !running && sub
+                ? () => (
+                    <Pressable
+                      hitSlop={8}
+                      onPress={() => {
+                        Alert.alert(t('Remove sub-agent'), sub.title, [
+                          { text: t('Cancel'), style: 'cancel' },
+                          {
+                            text: t('Remove'),
+                            style: 'destructive',
+                            onPress: () => {
+                              void deleteSubagent(parentId, id).then((ok) => {
+                                if (ok && router.canGoBack()) router.back()
+                              })
+                            },
+                          },
+                        ])
+                      }}
+                      className="px-2 py-1 active:opacity-60"
+                    >
+                      <Text className="text-sm font-medium text-destructive">{t('Remove')}</Text>
+                    </Pressable>
+                  )
+                : undefined,
         }}
       />
       {timeline?.loading && !items.length ? (

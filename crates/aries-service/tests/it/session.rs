@@ -761,6 +761,25 @@ async fn an_agent_s_own_agents_commands_and_kept_rules() {
         ),
         (&json!("sub_agent"), &json!("completed"))
     );
+
+    let removed = ask(
+        &mut socket,
+        json!({"type":"agent.provider_subagents.delete.request","parentAgentId":agent,"subagentId":"task1"}),
+    )
+    .await;
+    assert_eq!(
+        removed["payload"]["deletedIds"],
+        json!(["task1"]),
+        "{removed}"
+    );
+    assert_eq!(removed["payload"]["remaining"], 0, "{removed}");
+
+    let after = ask(
+        &mut socket,
+        json!({"type":"agent.provider_subagents.list.request","parentAgentId":agent}),
+    )
+    .await;
+    assert_eq!(after["payload"]["subagents"], json!([]), "{after}");
 }
 
 /// A `codex` that cannot list its skills the first time it is asked

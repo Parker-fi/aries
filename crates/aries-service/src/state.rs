@@ -95,6 +95,8 @@ pub struct State {
     /// The agents each agent has started, as its provider told of them.
     #[serde(default)]
     pub subagents: BTreeMap<String, Vec<Value>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dismissed_subagents: BTreeMap<String, Vec<String>>,
     /// Coalesced worker completion deliveries waiting for their parent agent.
     #[serde(default)]
     pub inbox: BTreeMap<String, Vec<Value>>,

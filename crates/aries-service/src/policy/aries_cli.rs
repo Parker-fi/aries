@@ -107,6 +107,7 @@ fn is_aries_orch_argv(argv: &[String]) -> bool {
                 ..
             ]
             | ["board", "list" | "read" | "publish", ..]
+            | ["subagent", "list" | "delete" | "cleanup" | "rm", ..]
     )
 }
 

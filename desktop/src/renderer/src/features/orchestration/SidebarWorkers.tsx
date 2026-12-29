@@ -1,4 +1,4 @@
-import { Archive, Check, ChevronDown, Ellipsis, Square } from 'lucide-react'
+import { Archive, Check, ChevronDown, Ellipsis, Square, Trash2 } from 'lucide-react'
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ContextMenu,
@@ -35,7 +35,7 @@ import { cn } from '@/lib/utils'
 import { openAgent, stopAgent, useApp } from '@/store/app'
 import { useSettings } from '@/store/settings'
 import { Mark } from '../composer/marks'
-import { useConversation } from '../conversation/store'
+import { cleanupSettledSubagents, deleteSubagent, stopBackground, useConversation } from '../conversation/store'
 import { Spark, StatusMark } from '../shell/StatusMark'
 import { useElapsed, workerActivitySummary } from './activity'
 import { applyWorkerChanges, cleanupWorker, openSubagentView, openWorkerView, useOrchestration } from './store'
@@ -556,8 +556,12 @@ function SidebarNativeSubagentRow({
   trunkWarnBelow: boolean
   selected: boolean
 }) {
+  const [menuOpen, setMenuOpen] = useState(false)
   const activeRun = sub.status === 'running'
   const failed = sub.status === 'failed'
+  const settledCount = useConversation(
+    (s) => (s.subagents[parentId] ?? NO_SUBS).filter((x) => x.status !== 'running').length,
+  )
   const detail = nativeSubagentSubtitle(sub)
   const origin = nativeOrigin(sub)
   const child = nativeAsChild(parentId, sub, parentProvider, seq)
@@ -568,6 +572,114 @@ function SidebarNativeSubagentRow({
     if (!(view.kind === 'workspace' && view.agentId === parentId)) openAgent(parentId)
     openSubagentView(parentId, sub.id)
   }
+
+  const hasMenu = !activeRun || !!sub.stopToken || settledCount > 1
+
+  const renderMenuItems = (
+    Item: typeof DropdownMenuItem | typeof ContextMenuItem,
+    Sep: typeof DropdownMenuSeparator | typeof ContextMenuSeparator,
+  ) => (
+    <>
+      {activeRun && sub.stopToken && (
+        <Item onSelect={() => stopBackground(parentId, sub.id, sub.stopToken!)}>
+          <Square className="size-3.5" />
+          {t('Stop')}
+        </Item>
+      )}
+      {!activeRun && (
+        <Item variant="destructive" onSelect={() => void deleteSubagent(parentId, sub.id)}>
+          <Trash2 className="size-3.5" />
+          {t('Remove sub-agent')}
+        </Item>
+      )}
+      {settledCount > 1 && (
+        <>
+          {(!activeRun || !!sub.stopToken) && <Sep />}
+          <Item variant="destructive" onSelect={() => void cleanupSettledSubagents(parentId)}>
+            <Archive className="size-3.5" />
+            {t('Clear completed')}
+          </Item>
+        </>
+      )}
+    </>
+  )
+
+  const rowBody = (
+    <div
+      className={cn(
+        'group flex h-[28px] min-w-0 flex-1 items-center rounded-lg pr-1.5 transition-colors hover:bg-sidebar-accent/60 data-[state=open]:bg-sidebar-accent/60',
+        selected && 'bg-sidebar-accent',
+      )}
+    >
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            onClick={open}
+            className="flex h-full min-w-0 flex-1 items-center gap-1.5 pl-2 pr-1 text-left"
+          >
+            <ChildOriginMark
+              origin={origin}
+              size={14}
+              className={cn('transition-opacity', !selected && !activeRun && 'opacity-80 group-hover:opacity-100')}
+            />
+            <ChildDisplayTitle
+              child={child}
+              className={cn(
+                'flex-1 text-[12.5px] transition-colors',
+                activeRun || selected
+                  ? 'font-medium text-foreground'
+                  : 'text-foreground/75 group-hover:text-foreground',
+              )}
+            />
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="right" sideOffset={8} className="max-w-[260px] text-[11.5px]">
+          <div className="flex flex-col gap-0.5">
+            <span className="font-medium">{label}</span>
+            {detail && <span className="opacity-80">{detail}</span>}
+          </div>
+        </TooltipContent>
+      </Tooltip>
+      {hasMenu && (
+        <div
+          className={cn(
+            'flex shrink-0 items-center overflow-hidden transition-opacity',
+            menuOpen
+              ? 'max-w-[40px] opacity-100'
+              : 'max-w-0 opacity-0 group-has-focus-visible:max-w-[40px] group-has-focus-visible:opacity-100 group-hover:max-w-[40px] group-hover:opacity-100',
+          )}
+        >
+          <DropdownMenu onOpenChange={setMenuOpen}>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                aria-label={t('More')}
+                className="flex size-5 items-center justify-center rounded text-muted-foreground/80 hover:bg-foreground/[0.08]"
+              >
+                <Ellipsis className="size-3" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-44">
+              {renderMenuItems(DropdownMenuItem, DropdownMenuSeparator)}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      )}
+      {(activeRun || failed) && (
+        <span
+          className={cn(
+            'pointer-events-none flex shrink-0 items-center overflow-hidden transition-opacity',
+            hasMenu &&
+              'group-has-focus-visible:max-w-0 group-has-focus-visible:opacity-0 group-hover:max-w-0 group-hover:opacity-0',
+            hasMenu && (menuOpen ? 'max-w-0 opacity-0' : 'max-w-[18px]'),
+          )}
+        >
+          <StatusMark status={activeRun ? 'running' : 'failed'} className="mr-0.5" />
+        </span>
+      )}
+    </div>
+  )
 
   return (
     <div
@@ -586,48 +698,16 @@ function SidebarNativeSubagentRow({
         trunkFlowBelow={trunkFlowBelow}
         trunkWarnBelow={trunkWarnBelow}
       />
-      <div
-        className={cn(
-          'group flex h-[28px] min-w-0 flex-1 items-center rounded-lg pr-1.5 transition-colors hover:bg-sidebar-accent/60',
-          selected && 'bg-sidebar-accent',
-        )}
-      >
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              onClick={open}
-              className="flex h-full min-w-0 flex-1 items-center gap-1.5 pl-2 pr-1 text-left"
-            >
-              <ChildOriginMark
-                origin={origin}
-                size={14}
-                className={cn('transition-opacity', !selected && !activeRun && 'opacity-80 group-hover:opacity-100')}
-              />
-              <ChildDisplayTitle
-                child={child}
-                className={cn(
-                  'flex-1 text-[12.5px] transition-colors',
-                  activeRun || selected
-                    ? 'font-medium text-foreground'
-                    : 'text-foreground/75 group-hover:text-foreground',
-                )}
-              />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent side="right" sideOffset={8} className="max-w-[260px] text-[11.5px]">
-            <div className="flex flex-col gap-0.5">
-              <span className="font-medium">{label}</span>
-              {detail && <span className="opacity-80">{detail}</span>}
-            </div>
-          </TooltipContent>
-        </Tooltip>
-        {(activeRun || failed) && (
-          <span className="pointer-events-none flex shrink-0 items-center">
-            <StatusMark status={activeRun ? 'running' : 'failed'} className="mr-0.5" />
-          </span>
-        )}
-      </div>
+      {hasMenu ? (
+        <ContextMenu>
+          <ContextMenuTrigger asChild>{rowBody}</ContextMenuTrigger>
+          <ContextMenuContent className="min-w-44">
+            {renderMenuItems(ContextMenuItem, ContextMenuSeparator)}
+          </ContextMenuContent>
+        </ContextMenu>
+      ) : (
+        rowBody
+      )}
     </div>
   )
 }

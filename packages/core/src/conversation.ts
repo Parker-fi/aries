@@ -369,6 +369,12 @@ export function upsertSubagent(list: Subagent[] | undefined, sub: Subagent): Sub
   return out
 }
 
+export function removeSubagents(list: Subagent[] | undefined, ids: readonly string[]): Subagent[] {
+  if (!list?.length || !ids.length) return list ?? []
+  const gone = new Set(ids)
+  return list.filter((s) => !gone.has(s.id))
+}
+
 export function sortSubagents(list: Subagent[]): Subagent[] {
   return list
     .map((s, i) => [s, i] as const)

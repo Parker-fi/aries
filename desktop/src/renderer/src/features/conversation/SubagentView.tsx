@@ -1,4 +1,4 @@
-import { ArrowLeft, Bot, RefreshCw, Square } from 'lucide-react'
+import { ArrowLeft, Bot, RefreshCw, Square, Trash2 } from 'lucide-react'
 import { type ReactNode, useEffect, useMemo } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { Button } from '@/components/ui/button'
@@ -23,7 +23,7 @@ import { closeWorkerView } from '../orchestration/store'
 import { StatusDot } from '../StatusDot'
 import { Timeline } from '../timeline/Timeline'
 import { TimelineActionsContext } from './MessageActions'
-import { loadSubTimeline, stopBackground, subTimelineKey, useConversation } from './store'
+import { deleteSubagent, loadSubTimeline, stopBackground, subTimelineKey, useConversation } from './store'
 
 const POLL_MS = 2000
 const NO_SUBS: Subagent[] = []
@@ -179,6 +179,22 @@ export function SubagentView({
             >
               <Square className="size-2.5" />
               {t('Stop')}
+            </Button>
+          )}
+          {!running && sub && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="size-6 text-muted-foreground hover:text-destructive"
+              title={t('Remove sub-agent')}
+              aria-label={t('Remove sub-agent')}
+              onClick={() => {
+                void deleteSubagent(parentId, id).then((ok) => {
+                  if (ok) closeWorkerView()
+                })
+              }}
+            >
+              <Trash2 className="size-3.5" />
             </Button>
           )}
           <Button

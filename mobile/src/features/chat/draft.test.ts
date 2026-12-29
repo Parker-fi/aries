@@ -32,6 +32,8 @@ const {
   mentionPath,
   sendFromComposer,
   bindSession,
+  cleanupSettledSubagents,
+  deleteSubagent,
   watchSubTimeline,
   loadSubTimeline,
 } = store
@@ -261,6 +263,55 @@ describe('sub-agent timeline watching and LRU eviction', () => {
     expect(keys).toContain(`closed-${MAX_SUB_TIMELINES + 3}`)
 
     unwatchProtected()
+    bindSession(null)
+  })
+
+  it('removes native sub-agents on remove events and delete/cleanup requests', async () => {
+    const handlers = new Map<string, (payload: Record<string, unknown>) => void>()
+    const request = vi.fn(async (type: string, payload: Record<string, unknown>) => {
+      if (type === 'agent.provider_subagents.delete.request') {
+        if (payload.all) return { parentAgentId: 'p1', deletedIds: ['s2'], remaining: 1 }
+        return { parentAgentId: 'p1', deletedIds: ['s1'], remaining: 2 }
+      }
+      return {}
+    })
+    bindSession({
+      client: { request },
+      onServiceEvent: (type: string, fn: (payload: Record<string, unknown>) => void) => {
+        handlers.set(type, fn)
+        return () => handlers.delete(type)
+      },
+      store: { subscribe: () => () => {}, getState: () => ({ agents: {} }) },
+    } as unknown as Session)
+
+    useChat.setState({
+      subagents: {
+        p1: [
+          { id: 's1', parentId: 'p1', title: 'Done 1', subtitle: 'self', status: 'completed' },
+          { id: 's2', parentId: 'p1', title: 'Done 2', subtitle: 'self', status: 'canceled' },
+          { id: 's3', parentId: 'p1', title: 'Live', subtitle: 'self', status: 'running' },
+        ],
+      },
+      subTimelines: {
+        s1: { items: [], loading: false },
+        s2: { items: [], loading: false },
+      },
+    })
+
+    expect(await deleteSubagent('p1', 's1')).toBe(true)
+    expect(useChat.getState().subagents.p1?.map((s) => s.id)).toEqual(['s2', 's3'])
+    expect(useChat.getState().subTimelines.s1).toBeUndefined()
+
+    expect(await cleanupSettledSubagents('p1')).toBe(1)
+    expect(useChat.getState().subagents.p1?.map((s) => s.id)).toEqual(['s3'])
+
+    handlers.get('agent.provider_subagents.update')?.({
+      kind: 'remove',
+      parentAgentId: 'p1',
+      subagentIds: ['s3'],
+    })
+    expect(useChat.getState().subagents.p1).toEqual([])
+
     bindSession(null)
   })
 })

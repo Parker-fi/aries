@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 const VALUE_FLAGS: &str = "--to --route --context --attach --role --isolation --group --label --effort --timeout --mode --prompt-file --parent --path --tail --offset --home --title --kind --summary --file --fallback --require --exclude";
 const ORCH_KEYS: &str = "workerId agent completed waitingOnHuman stillRunning workers summary providers boardId isError peer";
-const ACTIONS: &str = "delegate wait send read apply status targets route diff artifacts cleanup cancel board board_list board_read board_publish board_update board_delete";
+const ACTIONS: &str = "delegate wait send read apply status targets route diff artifacts cleanup cancel board board_list board_read board_publish board_update board_delete subagents subagents_list subagents_delete";
 const CLI_STATUSES: &str = "idle running initializing error failed interrupted canceled completed";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -351,6 +351,10 @@ fn infer_json_action(obj: &Value) -> Option<&'static str> {
         Some("status")
     } else if obj["candidates"].is_array() && obj["provider"].is_string() {
         Some("route")
+    } else if obj["subagents"].is_array() {
+        Some("subagents_list")
+    } else if obj["parentAgentId"].is_string() && obj["deletedIds"].is_array() {
+        Some("subagents_delete")
     } else if obj["boardId"].is_string() {
         Some(if obj["items"].is_array() {
             "board_list"
