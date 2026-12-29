@@ -1,16 +1,34 @@
-import { type DiffFile, type DiffHunk, hunkLabel, type LineKind } from '@aries/core/diffView'
+import { type DiffFile, type DiffHunk, hunkLabel, type LineKind } from './diffView'
 
 export {
+  badgeOf,
   type DiffFile,
   diffFileOf,
   type DiffHunk,
+  type DiffLine,
+  type DiffSet,
   diffSetOf,
   errorOf,
   hunkLabel,
   type LineKind,
   splitPath,
   totals,
-} from '@aries/core/diffView'
+} from './diffView'
+
+export const MAX_DIFF_LINE_CHARS = 2000
+export const MAX_DIFF_WIDTH = 7200
+
+export const expandTabs = (s: string): string => (s.includes('\t') ? s.replace(/\t/g, '    ') : s)
+
+export function clampDiffLine(s: string, maxChars = MAX_DIFF_LINE_CHARS): string {
+  const expanded = expandTabs(s)
+  return expanded.length > maxChars ? `${expanded.slice(0, maxChars - 1)}…` : expanded
+}
+
+export function clampDiffWidth(measuredWidth: number, screenWidth: number, maxWidth = MAX_DIFF_WIDTH): number {
+  const cap = Math.max(screenWidth, maxWidth)
+  return Math.min(Math.max(screenWidth, measuredWidth), cap)
+}
 
 export type Side = 'old' | 'new'
 
@@ -31,7 +49,7 @@ export interface HunkHeader {
   hidden: number
 }
 
-export function unifiedRows(file: DiffFile): (UnifiedRow | HunkHeader)[] {
+export function unifiedFileRows(file: DiffFile): (UnifiedRow | HunkHeader)[] {
   const rows: (UnifiedRow | HunkHeader)[] = []
   let lastOldEnd = 1
   file.hunks.forEach((h, hi) => {
@@ -45,6 +63,48 @@ export function unifiedRows(file: DiffFile): (UnifiedRow | HunkHeader)[] {
       rows.push(row)
     })
     lastOldEnd = h.oldStart + h.oldCount
+  })
+  return rows
+}
+
+export interface DiffNotes {
+  binary: string
+  tooLarge: string
+}
+
+export type DiffRow =
+  | { type: 'file'; key: string; file: DiffFile }
+  | { type: 'hunk'; key: string; label: string; hidden: number }
+  | { type: 'line'; key: string; kind: LineKind; content: string; oldLine?: number; newLine?: number }
+  | { type: 'note'; key: string; text: string }
+
+export function unifiedFilesRows(files: DiffFile[], heads: boolean, notes: DiffNotes): DiffRow[] {
+  const rows: DiffRow[] = []
+  files.forEach((file, fi) => {
+    if (heads) rows.push({ type: 'file', key: `f${fi}`, file })
+    if (file.status === 'binary' || file.status === 'too_large') {
+      rows.push({ type: 'note', key: `n${fi}`, text: file.status === 'binary' ? notes.binary : notes.tooLarge })
+      return
+    }
+    for (const row of unifiedFileRows(file)) {
+      if (row.type === 'hunk') {
+        rows.push({
+          type: 'hunk',
+          key: `h${fi}:${row.hunk}`,
+          label: row.label,
+          hidden: row.hidden,
+        })
+      } else {
+        rows.push({
+          type: 'line',
+          key: `l${fi}:${row.hunk}:${row.index}`,
+          kind: row.kind,
+          content: clampDiffLine(row.content),
+          oldLine: row.oldLine,
+          newLine: row.newLine,
+        })
+      }
+    }
   })
   return rows
 }
@@ -63,7 +123,7 @@ export interface SplitRow {
   new?: SplitCell
 }
 
-export function splitRows(file: DiffFile): (SplitRow | HunkHeader)[] {
+export function splitFileRows(file: DiffFile): (SplitRow | HunkHeader)[] {
   const rows: (SplitRow | HunkHeader)[] = []
   let lastOldEnd = 1
   file.hunks.forEach((h, hi) => {
@@ -99,6 +159,8 @@ export function splitRows(file: DiffFile): (SplitRow | HunkHeader)[] {
   })
   return rows
 }
+
+export { splitFileRows as splitRows, unifiedFileRows as unifiedRows }
 
 export function oneSided(file: DiffFile): boolean {
   return file.isNew || file.isDeleted || file.additions === 0 || file.deletions === 0

@@ -5,10 +5,13 @@ import { useLayout } from '@/store/layout'
 import { usePanes } from '../tabs/store'
 import { PR_FOLD_LINES, shouldFoldPrDiff } from './PullRequestView'
 import {
+  act,
   type Answer,
   diffKey,
   dockPrToPanel,
   fetchOp,
+  localRoot,
+  markSeen,
   NO_FILTERS,
   openPullRequestInApp,
   popPrHistory,
@@ -19,6 +22,7 @@ import {
   repoKey,
   resetInboxCache,
   sendPrPromptToAgent,
+  setMine,
   useInbox,
   viewKey,
 } from './store'
@@ -376,5 +380,76 @@ describe('github PR navigation and store', () => {
     expect(shouldFoldPrDiff(small)).toBe(false)
     expect(shouldFoldPrDiff(large)).toBe(true)
     expect(shouldFoldPrDiff(large, { 'large.ts': false })).toBe(false)
+  })
+
+  it('delegates seen, mine, localRoot, and host-switch reset cleanly through the core GitHub store', () => {
+    useInbox.setState({
+      data: {
+        'inbox:open': {
+          ok: true,
+          value: { items: [], local: { 'Caoxing9/Aries': '/Users/me/aries' } },
+        },
+      },
+      limits: { 'inbox:open': 160 },
+      selected: ['caoxing9/aries', 198],
+      panelPr: { repo: 'caoxing9/aries', number: 198, openedAt: 1 },
+      panelHistory: [{ repo: 'caoxing9/aries', number: 197, openedAt: 0 }],
+    })
+    expect(localRoot('caoxing9/aries')).toBe('/Users/me/aries')
+
+    markSeen([
+      {
+        repo: 'caoxing9/aries',
+        number: 198,
+        title: 'Test',
+        url: '',
+        draft: false,
+        author: 'me',
+        updatedAt: '2026-12-01T00:00:00Z',
+        createdAt: '2026-12-01T00:00:00Z',
+        state: 'open',
+        labels: [],
+        reviewRequested: false,
+      },
+    ])
+    expect(useInbox.getState().seen['caoxing9/aries#198']).toBe('2026-12-01T00:00:00Z')
+
+    setMine(true)
+    expect(useInbox.getState().mine).toBe(true)
+    setMine(false)
+    expect(useInbox.getState().mine).toBe(false)
+
+    resetInboxCache(false)
+    expect(useInbox.getState().data).toEqual({})
+    expect(useInbox.getState().limits).toEqual({})
+    expect(useInbox.getState().selected).toBeNull()
+    expect(useInbox.getState().panelPr).toBeNull()
+    expect(useInbox.getState().panelHistory).toEqual([])
+  })
+
+  it('does not fan out repo list refreshes on act() for cached repo:* entries', async () => {
+    useApp.setState({ conn: { status: 'open', hostname: 'local', version: '1' } })
+    useInbox.setState({
+      data: {
+        'inbox:open': { ok: true, value: { items: [] } },
+        [repoKey('/Users/me/repo-a', 'open', false)]: { ok: true, value: { items: [] } },
+        [repoKey('/Users/me/repo-b', 'merged', true)]: { ok: true, value: { items: [] } },
+      },
+    })
+    const ops: Record<string, unknown>[] = []
+    const req = vi.spyOn(client, 'request').mockImplementation(async (_type, body) => {
+      ops.push((body ?? {}) as Record<string, unknown>)
+      return { ok: true, items: [] }
+    })
+    try {
+      act('caoxing9/aries', 198, 'ready')
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(ops.some((op) => op.op === 'act')).toBe(true)
+      expect(ops.some((op) => op.op === 'checks')).toBe(true)
+      expect(ops.some((op) => op.op === 'inbox')).toBe(true)
+      expect(ops.some((op) => op.op === 'repo')).toBe(false)
+    } finally {
+      req.mockRestore()
+    }
   })
 })
