@@ -4,58 +4,20 @@ import {
   globalAttentionSummary,
   isCollaborationPaused,
   MAX_CONSECUTIVE_WORKER_FAILURES,
-} from '@aries/core/attention'
+} from './attention'
 import {
   type Agent,
   type AgentOrchStats,
-  type BoardItem,
   bubbledPendingOf,
+  hasWorkerWorktreeDiff,
   isRunning,
-  isWorkerActionableForApply,
   isSupervisedWorker,
+  isWorkerActionableForApply,
   type Permission,
-  type WorkerArtifact,
-} from '@aries/core/model'
-import { agentsOfWorkspace } from '@aries/core/session'
-import { mostUrgent, type RowStatus, rowStatus } from '@aries/core/sidebar'
-import type { DiffFile } from '@/features/changes/diff'
-
-export interface WorkerDiffPayload {
-  workerId: string
-  fromDirty: boolean
-  files: DiffFile[]
-  truncated: boolean
-  totalFiles: number
-  additions: number
-  deletions: number
-}
-
-export interface WorkerArtifactPreview {
-  relativePath: string
-  absolutePath: string
-  content: string
-  truncated: boolean
-  isBinary: boolean
-  sizeBytes: number
-}
-
-export interface WorkerArtifactsPayload {
-  workerId: string
-  runDir: string
-  workspaceDir: string
-  artifacts: WorkerArtifact[]
-  file?: WorkerArtifactPreview
-}
-
-export interface BoardItemReadPayload {
-  boardId: string
-  item: BoardItem
-  absolutePath: string
-  content: string
-  truncated: boolean
-  isBinary: boolean
-  sizeBytes: number
-}
+  supervisedWorkersOf,
+} from './model'
+import { agentsOfWorkspace } from './session'
+import { mostUrgent, type RowStatus, rowStatus } from './sidebar'
 
 export interface ConversationSquadSummary {
   workers: Agent[]
@@ -77,6 +39,17 @@ export type WorkerPrimaryAction =
   | { kind: 'artifacts'; count: number; emphasized: boolean }
   | { kind: 'send-to-main'; emphasized: false }
 
+export interface WorkerSubtreeIndex {
+  get(parentId: string): Agent[] | undefined
+}
+
+export type BubbledPendingEntry = { agent: Agent; permission: Permission; fromWorker: boolean }
+
+type AgentsSnapshot = Record<string, Agent>
+
+const EMPTY_AGENTS: Agent[] = []
+const MAX_SELECTOR_CACHE = 64
+
 export function workerHasUnappliedDiff(w: Agent): boolean {
   return w.workerState?.deliverable?.kind === 'worktree' && isWorkerActionableForApply(w)
 }
@@ -85,7 +58,7 @@ export function workerHasUnappliedArtifacts(w: Agent): boolean {
   return w.workerState?.deliverable?.kind === 'artifacts' && isWorkerActionableForApply(w)
 }
 
-function workerUrgencyRank(w: Agent): number {
+function displayUrgencyRank(w: Agent): number {
   if (w.pending.length > 0) return 5
   if (isRunning(w)) return 4
   if (w.status === 'error' || w.lineage?.outcome === 'interrupted' || w.attentionReason === 'interrupted') return 3
@@ -96,66 +69,17 @@ function workerUrgencyRank(w: Agent): number {
 
 export function sortWorkersForDisplay(workers: readonly Agent[]): Agent[] {
   return [...workers].sort((a, b) => {
-    const rank = workerUrgencyRank(b) - workerUrgencyRank(a)
+    const rank = displayUrgencyRank(b) - displayUrgencyRank(a)
     if (rank !== 0) return rank
     return (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt)
   })
 }
 
-export interface WorkerSubtreeIndex {
-  get(parentId: string): Agent[] | undefined
-}
-
-export function indexSupervisedWorkers(agents: Record<string, Agent>): WorkerSubtreeIndex {
-  const direct = new Map<string, Agent[]>()
-  for (const agent of Object.values(agents)) {
-    if (agent.archived || agent.lineage?.role === 'handoff') continue
-    const pid = agent.parentId
-    const lineagePid = agent.lineage?.parentAgentId
-    if (pid) {
-      let list = direct.get(pid)
-      if (!list) {
-        list = []
-        direct.set(pid, list)
-      }
-      list.push(agent)
-    }
-    if (lineagePid && lineagePid !== pid) {
-      let list = direct.get(lineagePid)
-      if (!list) {
-        list = []
-        direct.set(lineagePid, list)
-      }
-      list.push(agent)
-    }
-  }
-
-  const cache = new Map<string, Agent[] | undefined>()
+export function indexSupervisedWorkers(agents: AgentsSnapshot): WorkerSubtreeIndex {
   return {
     get(parentId: string): Agent[] | undefined {
-      if (cache.has(parentId)) return cache.get(parentId)
-      if (!direct.has(parentId)) {
-        cache.set(parentId, undefined)
-        return undefined
-      }
-      const out: Agent[] = []
-      const visited = new Set<string>([parentId])
-      const queue: string[] = [parentId]
-      while (queue.length > 0) {
-        const cur = queue.shift()!
-        const children = direct.get(cur)
-        if (!children) continue
-        for (const a of children) {
-          if (visited.has(a.id)) continue
-          if (cur !== parentId && !isSupervisedWorker(a)) continue
-          visited.add(a.id)
-          out.push(a)
-          if (isSupervisedWorker(a)) queue.push(a.id)
-        }
-      }
-      const result = out.length > 0 ? out.sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : undefined
-      cache.set(parentId, result)
-      return result
+      const list = supervisedWorkersOf(agents, parentId)
+      return list.length > 0 ? list : undefined
     },
   }
 }
@@ -167,15 +91,11 @@ export function rowStatusFromWorkers(agent: Agent, workers: readonly Agent[]): R
   for (const child of workers) {
     if (child.archived || !isSupervisedWorker(child)) continue
     if (child.pending.length) marks.push('needs-you')
-    else if (child.status === 'running' || child.status === 'initializing') marks.push('running')
+    else if (isRunning(child)) marks.push('running')
     else if (child.requiresAttention && child.status === 'error') marks.push('failed')
   }
   return mostUrgent(marks)
 }
-
-export type BubbledPendingEntry = { agent: Agent; permission: Permission; fromWorker: boolean }
-
-const MAX_SELECTOR_CACHE = 64
 
 function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
   if (!map.has(key) && map.size >= MAX_SELECTOR_CACHE) {
@@ -185,21 +105,61 @@ function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
   map.set(key, value)
 }
 
-const attentionCountCache = new WeakMap<Record<string, Agent>, number>()
-const bubbledPendingCache = new WeakMap<Record<string, Agent>, Map<string, BubbledPendingEntry | undefined>>()
+let bubbledPendingCache = new WeakMap<AgentsSnapshot, Map<string, BubbledPendingEntry | undefined>>()
 const lastBubbledPending = new Map<string, BubbledPendingEntry>()
-const workspaceAgentsCache = new WeakMap<Record<string, Agent>, Map<string, Agent[]>>()
+let workspaceAgentsCache = new WeakMap<AgentsSnapshot, Map<string, Agent[]>>()
 const lastWorkspaceAgents = new Map<string, Agent[]>()
+let supervisedIndexCache = new WeakMap<AgentsSnapshot, WorkerSubtreeIndex>()
+let supervisedWorkersCache = new WeakMap<AgentsSnapshot, Map<string, Agent[]>>()
+const lastSupervisedWorkers = new Map<string, Agent[]>()
+let latestAgentByTitleCache = new WeakMap<AgentsSnapshot, Map<string, string>>()
+let stableAttentionSummaryCache = new WeakMap<AgentsSnapshot, GlobalAttentionSummary>()
+let lastAttentionSummary: GlobalAttentionSummary | null = null
 
-export function cachedAttentionCount(agents: Record<string, Agent>): number {
-  const hit = attentionCountCache.get(agents)
-  if (hit !== undefined) return hit
-  const count = globalAttentionCount(agents)
-  attentionCountCache.set(agents, count)
-  return count
+export function clearOrchestrationSelectorCaches(): void {
+  bubbledPendingCache = new WeakMap()
+  lastBubbledPending.clear()
+  workspaceAgentsCache = new WeakMap()
+  lastWorkspaceAgents.clear()
+  supervisedIndexCache = new WeakMap()
+  supervisedWorkersCache = new WeakMap()
+  lastSupervisedWorkers.clear()
+  latestAgentByTitleCache = new WeakMap()
+  stableAttentionSummaryCache = new WeakMap()
+  lastAttentionSummary = null
 }
 
-export function cachedBubbledPending(agents: Record<string, Agent>, agentId: string): BubbledPendingEntry | undefined {
+const sameAgents = (a: readonly Agent[], b: readonly Agent[]): boolean =>
+  a.length === b.length && a.every((x, i) => x === b[i])
+
+function stableAgentsByKey(
+  snapshots: WeakMap<AgentsSnapshot, Map<string, Agent[]>>,
+  last: Map<string, Agent[]>,
+  agents: AgentsSnapshot,
+  key: string,
+  compute: () => Agent[],
+): Agent[] {
+  let byKey = snapshots.get(agents)
+  if (!byKey) {
+    byKey = new Map()
+    snapshots.set(agents, byKey)
+  }
+  const hit = byKey.get(key)
+  if (hit) return hit
+  const list = compute()
+  const prev = last.get(key)
+  const stable = list.length === 0 ? EMPTY_AGENTS : prev && sameAgents(prev, list) ? prev : list
+  if (stable.length > 0) setBounded(last, key, stable)
+  else last.delete(key)
+  setBounded(byKey, key, stable)
+  return stable
+}
+
+export function cachedAttentionCount(agents: AgentsSnapshot): number {
+  return globalAttentionCount(agents)
+}
+
+export function cachedBubbledPending(agents: AgentsSnapshot, agentId: string): BubbledPendingEntry | undefined {
   let byAgent = bubbledPendingCache.get(agents)
   if (!byAgent) {
     byAgent = new Map()
@@ -222,45 +182,11 @@ export function cachedBubbledPending(agents: Record<string, Agent>, agentId: str
   return stable
 }
 
-export function cachedWorkspaceAgents(agents: Record<string, Agent>, workspaceId: string | undefined): Agent[] {
+export function cachedWorkspaceAgents(agents: AgentsSnapshot, workspaceId: string | undefined): Agent[] {
   if (!workspaceId) return EMPTY_AGENTS
-  let byWorkspace = workspaceAgentsCache.get(agents)
-  if (!byWorkspace) {
-    byWorkspace = new Map()
-    workspaceAgentsCache.set(agents, byWorkspace)
-  }
-  const hit = byWorkspace.get(workspaceId)
-  if (hit) return hit
-  const list = agentsOfWorkspace(agents, workspaceId)
-  const prev = lastWorkspaceAgents.get(workspaceId)
-  const stable =
-    list.length === 0
-      ? EMPTY_AGENTS
-      : prev && prev.length === list.length && prev.every((a, i) => a === list[i])
-        ? prev
-        : list
-  if (stable.length > 0) setBounded(lastWorkspaceAgents, workspaceId, stable)
-  else lastWorkspaceAgents.delete(workspaceId)
-  setBounded(byWorkspace, workspaceId, stable)
-  return stable
-}
-
-const EMPTY_AGENTS: Agent[] = []
-
-type AgentsSnapshot = Record<string, Agent>
-
-const supervisedIndexCache = new WeakMap<AgentsSnapshot, WorkerSubtreeIndex>()
-const supervisedWorkersCache = new WeakMap<AgentsSnapshot, Map<string, Agent[]>>()
-const lastSupervisedWorkers = new Map<string, Agent[]>()
-const latestAgentByTitleCache = new WeakMap<AgentsSnapshot, Map<string, string>>()
-const stableAttentionSummaryCache = new WeakMap<AgentsSnapshot, GlobalAttentionSummary>()
-let lastAttentionSummary: GlobalAttentionSummary | null = null
-
-export function clearOrchestrationSelectorCaches(): void {
-  lastBubbledPending.clear()
-  lastWorkspaceAgents.clear()
-  lastSupervisedWorkers.clear()
-  lastAttentionSummary = null
+  return stableAgentsByKey(workspaceAgentsCache, lastWorkspaceAgents, agents, workspaceId, () =>
+    agentsOfWorkspace(agents, workspaceId),
+  )
 }
 
 function sameAttentionSummary(a: GlobalAttentionSummary, b: GlobalAttentionSummary): boolean {
@@ -295,31 +221,6 @@ export function cachedStableAttentionSummary(agents: AgentsSnapshot): GlobalAtte
     lastAttentionSummary && sameAttentionSummary(lastAttentionSummary, summary) ? lastAttentionSummary : summary
   lastAttentionSummary = stable
   stableAttentionSummaryCache.set(agents, stable)
-  return stable
-}
-
-const sameAgents = (a: readonly Agent[], b: readonly Agent[]) => a.length === b.length && a.every((x, i) => x === b[i])
-
-function stableAgentsByKey(
-  snapshots: WeakMap<AgentsSnapshot, Map<string, Agent[]>>,
-  last: Map<string, Agent[]>,
-  agents: AgentsSnapshot,
-  key: string,
-  compute: () => Agent[],
-): Agent[] {
-  let byKey = snapshots.get(agents)
-  if (!byKey) {
-    byKey = new Map()
-    snapshots.set(agents, byKey)
-  }
-  const hit = byKey.get(key)
-  if (hit) return hit
-  const list = compute()
-  const prev = last.get(key)
-  const stable = list.length === 0 ? EMPTY_AGENTS : prev && sameAgents(prev, list) ? prev : list
-  if (stable.length > 0) setBounded(last, key, stable)
-  else last.delete(key)
-  setBounded(byKey, key, stable)
   return stable
 }
 
@@ -411,7 +312,7 @@ export function resolveWorkerPrimaryAction(
   const isWorktree = lineage?.isolation === 'worktree' && !lineage.worktreeRemoved
   const isIsoDir = lineage?.isolation === 'isolated-dir' && !lineage.worktreeRemoved
   const diff = lineage?.diffStat
-  const hasDiff = !!diff && (diff.files.length > 0 || diff.additions > 0 || diff.deletions > 0)
+  const hasDiff = !!diff && hasWorkerWorktreeDiff(worker)
   const artifacts = lineage?.artifacts ?? []
   const canApply = isWorkerActionableForApply(worker)
 
@@ -431,17 +332,6 @@ export function resolveWorkerPrimaryAction(
     return { kind: 'send-to-main', emphasized: false }
   }
   return null
-}
-
-export function resolveSelectiveApplyPaths(allPaths: readonly string[], selected: ReadonlySet<string>): string[] {
-  const out: string[] = []
-  const seen = new Set<string>()
-  for (const path of allPaths) {
-    if (!selected.has(path) || seen.has(path)) continue
-    seen.add(path)
-    out.push(path)
-  }
-  return out
 }
 
 export function conciseReplyExcerpt(text: string, maxChars = 160): string {
@@ -464,7 +354,7 @@ export function formatOrchStats(stats: AgentOrchStats | undefined): string {
     parts.push(secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`)
   }
   if (typeof stats.totalCostUsd === 'number' && stats.totalCostUsd > 0) {
-    parts.push(stats.totalCostUsd < 0.01 ? `<$0.01` : `$${stats.totalCostUsd.toFixed(2)}`)
+    parts.push(stats.totalCostUsd < 0.01 ? '<$0.01' : `$${stats.totalCostUsd.toFixed(2)}`)
   }
   return parts.join(' · ')
 }
