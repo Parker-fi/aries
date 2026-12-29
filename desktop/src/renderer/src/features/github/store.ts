@@ -1,14 +1,19 @@
 import { create } from 'zustand'
 import type { PullRequestRef, PullRequestTab } from '@aries/core/github'
-import { notify, openAgent, setDraft, showNewWorkspace, showPage, useApp } from '@/store/app'
+import { client, notify, onConnected, openAgent, setDraft, showNewWorkspace, showPage, useApp } from '@/store/app'
 import { share } from '@/store/share'
 import { closeExplorerTab, EXPLORER_FITS, openPanel } from '@/store/layout'
-import type { GithubOp } from '../../../../shared/github'
 import { viewOf } from '../composer/editor'
-import { INBOX_PAGE, inboxOf, type InboxItem, STATES } from '@aries/core/pr'
+import {
+  type GithubAnswer,
+  type GithubOp,
+  INBOX_PAGE,
+  inboxOf,
+  type InboxItem,
+  type PrAction,
+  STATES,
+} from '@aries/core/pr'
 import { closePane, showPane, usePanes } from '../tabs/store'
-
-type Json = Record<string, unknown>
 
 export const PR_PANEL = 'pull-request'
 
@@ -58,7 +63,7 @@ export function shows(f: Filters, item: InboxItem, now = Date.now()): boolean {
   )
 }
 
-export type Answer = { ok: true; value: Json } | { ok: false; error: string }
+export type Answer = GithubAnswer
 
 export interface OpenPrTarget {
   repo: string
@@ -187,15 +192,46 @@ interface FetchOptions {
   notifyOnError?: boolean
 }
 
+let generation = 0
+let persistInboxCache = true
+const pendingReads = new Map<string, { op: GithubOp; options: FetchOptions }>()
+
+export function resetInboxCache(persistCache = true): void {
+  generation += 1
+  persistInboxCache = persistCache
+  pendingReads.clear()
+  set({
+    data: {},
+    loading: {},
+    selected: null,
+    limits: {},
+    panelPr: null,
+    panelHistory: [],
+  })
+}
+
+async function requestOp(op: GithubOp): Promise<Answer> {
+  if (useApp.getState().conn.status !== 'open') return { ok: false, error: 'Not connected' }
+  try {
+    const value = await client.request('github.run.request', op, op.op === 'act' ? 150_000 : 90_000)
+    return { ok: true, value }
+  } catch (err) {
+    return { ok: false, error: (err as Error).message }
+  }
+}
+
 export async function fetchOp(op: GithubOp, options: FetchOptions = {}): Promise<boolean> {
   const key = keyOf(op)
   const isRead = op.op === 'inbox' || op.op === 'repo' || op.op === 'view' || op.op === 'checks' || op.op === 'diff'
+  if (isRead && useApp.getState().conn.status === 'connecting') {
+    pendingReads.set(key, { op, options })
+    return false
+  }
   if (isRead && get().loading[key]) return false
+  const gen = generation
   set((st) => ({ loading: { ...st.loading, [key]: true } }))
-  const answer: Answer =
-    typeof window !== 'undefined' && window.aries?.github
-      ? await window.aries.github(op)
-      : { ok: false, error: 'GitHub is not available here' }
+  const answer = await requestOp(op)
+  if (gen !== generation) return false
   set((st) => {
     const hadOk = st.data[key]?.ok === true
     const keepCached = !answer.ok && hadOk && (options.keepOnError || op.op === 'act' || op.op === 'comment')
@@ -210,12 +246,22 @@ export async function fetchOp(op: GithubOp, options: FetchOptions = {}): Promise
     }
     return { data, loading: { ...st.loading, [key]: false } }
   })
-  if (key.startsWith('inbox:') && answer.ok) {
+  if (persistInboxCache && key.startsWith('inbox:') && answer.ok) {
     const kept = Object.fromEntries(Object.entries(get().data).filter(([k, v]) => k.startsWith('inbox:') && v.ok))
     write(CACHE, kept)
   }
   return answer.ok
 }
+
+onConnected(() => {
+  const queued = [...pendingReads.values()]
+  pendingReads.clear()
+  for (const { op, options } of queued) void fetchOp(op, options)
+  const view = useApp.getState().view
+  if (view.kind === 'page' && view.page === 'inbox' && !queued.some(({ op }) => op.op === 'inbox')) {
+    refreshInbox()
+  }
+})
 
 const roots = () => Object.values(useApp.getState().projects).map((p) => p.rootPath)
 
@@ -295,7 +341,7 @@ export function select(repo: string, number: number): void {
   refreshPullRequest(repo, number)
 }
 
-export function act(repo: string, number: number, action: string): void {
+export function act(repo: string, number: number, action: PrAction): void {
   void fetchOp({ op: 'act', repo, number, action }).then((ok) => {
     if (!ok) return
     void fetchOp({ op: 'checks', repo, number }, { keepOnError: true })

@@ -1,16 +1,9 @@
-import type { PrAction } from '@aries/core/pr'
+import type { GithubOp, PrAction } from '@aries/core/pr'
 import { t } from '@/lib/i18n'
 
 type Json = Record<string, unknown>
 
-export type GithubOp =
-  | { op: 'inbox'; roots: string[]; state: string; limit: number }
-  | { op: 'repo'; root: string; state: string; limit: number; mine?: boolean }
-  | { op: 'view'; repo: string; number: number }
-  | { op: 'diff'; repo: string; number: number }
-  | { op: 'checks'; repo: string; number: number }
-  | { op: 'act'; repo: string; number: number; action: PrAction }
-  | { op: 'comment'; repo: string; number: number; body: string }
+export type { GithubOp }
 
 export function keyOf(op: GithubOp): string {
   switch (op.op) {
@@ -27,7 +20,7 @@ export function keyOf(op: GithubOp): string {
   }
 }
 
-export type GithubTransport = (op: GithubOp, key: string) => Promise<Json>
+export type GithubTransport = (op: GithubOp, key: string, timeoutMs: number) => Promise<Json>
 
 let transport: GithubTransport | null = null
 
@@ -35,11 +28,20 @@ export function setGithubTransport(next: GithubTransport | null): void {
   transport = next
 }
 
+function translateError(error: unknown): Error {
+  const message = error instanceof Error ? error.message : String(error)
+  if (/timed out/i.test(message)) return new Error(t('GitHub did not answer'))
+  if (/unsupported service request/i.test(message)) {
+    return new Error(t('Update Aries on the computer to use GitHub pull requests'))
+  }
+  return error instanceof Error ? error : new Error(message)
+}
+
 function ask(op: GithubOp, timeoutMs = 90_000): Promise<Json> {
   if (!transport) return Promise.reject(new Error(t('GitHub through the computer is not available yet')))
-  const asked = transport(op, keyOf(op))
+  const asked = transport(op, keyOf(op), timeoutMs)
   return new Promise<Json>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(t('GitHub did not answer'))), timeoutMs)
+    const timer = setTimeout(() => reject(new Error(t('GitHub did not answer'))), timeoutMs + 5_000)
     asked.then(
       (v) => {
         clearTimeout(timer)
@@ -47,7 +49,7 @@ function ask(op: GithubOp, timeoutMs = 90_000): Promise<Json> {
       },
       (e: unknown) => {
         clearTimeout(timer)
-        reject(e instanceof Error ? e : new Error(String(e)))
+        reject(translateError(e))
       },
     )
   })
