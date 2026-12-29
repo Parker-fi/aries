@@ -5460,8 +5460,6 @@ fn archive_workspace_agents(
     (changed, archived_children)
 }
 
-/// `made`: the worktree checked out for the workspace this request
-/// creates, when it asks for one (`create`).
 fn resolve_subagent_parent(state: &State, request: &Value) -> Result<String, String> {
     if let Some(tok) = request["token"]
         .as_str()
@@ -5482,6 +5480,8 @@ fn resolve_subagent_parent(state: &State, request: &Value) -> Result<String, Str
     text(request, "parentAgentId").map(str::to_owned)
 }
 
+/// `made`: the worktree checked out for the workspace this request
+/// creates, when it asks for one (`create`).
 fn answer(shared: &Shared, request: &Value, mut made: Option<Value>) -> Result<Value, String> {
     let mut host = shared.borrow_mut();
     let kind = text(request, "type")?;
