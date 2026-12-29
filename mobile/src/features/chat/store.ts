@@ -9,6 +9,7 @@ import {
   type Queued,
   type RewindMode,
   removeQueued,
+  removeSubagents,
   type SlashCommand,
   type Subagent,
   type Suggestion,
@@ -694,6 +695,64 @@ export function stopBackground(agentId: string, itemId: string, stopToken: strin
     .catch(failed('Could not stop it'))
 }
 
+function applySubagentRemovals(parentId: string, ids: readonly string[]): void {
+  if (!parentId || !ids.length) return
+  const gone = new Set(ids)
+  set((s) => {
+    const nextSubs = removeSubagents(s.subagents[parentId], ids)
+    const nextTimelines = { ...s.subTimelines }
+    for (const id of gone) {
+      delete nextTimelines[id]
+      subTimelineOrder.delete(id)
+    }
+    return {
+      subagents: { ...s.subagents, [parentId]: nextSubs },
+      subTimelines: nextTimelines,
+    }
+  })
+}
+
+export async function deleteSubagent(parentId: string, subagentId: string, force = false): Promise<boolean> {
+  if (!session) return false
+  try {
+    const res = await session.client.request('agent.provider_subagents.delete.request', {
+      parentAgentId: parentId,
+      subagentId,
+      force,
+    })
+    const deleted = Array.isArray(res.deletedIds)
+      ? res.deletedIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : [subagentId]
+    applySubagentRemovals(parentId, deleted)
+    notify(t('Sub-agent removed'))
+    return true
+  } catch (error) {
+    failed(t('Could not remove sub-agent'))(error)
+    return false
+  }
+}
+
+export async function cleanupSettledSubagents(parentId: string): Promise<number> {
+  if (!session) return 0
+  try {
+    const res = await session.client.request('agent.provider_subagents.delete.request', {
+      parentAgentId: parentId,
+      all: true,
+    })
+    const deleted = Array.isArray(res.deletedIds)
+      ? res.deletedIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : []
+    if (deleted.length > 0) {
+      applySubagentRemovals(parentId, deleted)
+      notify(tf(deleted.length === 1 ? 'Removed {} sub-agent' : 'Removed {} sub-agents', deleted.length))
+    }
+    return deleted.length
+  } catch (error) {
+    failed(t('Could not remove sub-agent'))(error)
+    return 0
+  }
+}
+
 export const MAX_SUB_TIMELINES = 10
 export const MAX_AGENT_CHAT_CACHE = 40
 
@@ -932,6 +991,14 @@ export function bindSession(next: Session | null): void {
   )
   offs.push(
     next.onServiceEvent('agent.provider_subagents.update', (payload) => {
+      if (payload.kind === 'remove') {
+        const parentId = typeof payload.parentAgentId === 'string' ? payload.parentAgentId : ''
+        const ids = Array.isArray(payload.subagentIds)
+          ? payload.subagentIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+          : []
+        applySubagentRemovals(parentId, ids)
+        return
+      }
       if (payload.kind !== 'upsert') return
       const sub = subagentOf(payload.subagent)
       if (!sub?.parentId) return

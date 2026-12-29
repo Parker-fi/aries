@@ -8,7 +8,7 @@ pub(crate) fn mcp_tool_schema() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["targets", "route", "delegate", "status", "wait", "send", "read", "diff", "artifacts", "apply", "cleanup", "cancel", "board"]},
+                "action": {"type": "string", "enum": ["targets", "route", "delegate", "status", "wait", "send", "read", "diff", "artifacts", "apply", "cleanup", "cancel", "board", "subagents"]},
                 "to": {"type": "string"},
                 "route": {"type": "object"},
                 "prompt": {"type": "string"},
@@ -239,6 +239,69 @@ pub(crate) fn mcp_call_request(token: &str, args: &Value) -> Result<Value, Strin
                 "token": token,
                 "itemId": if wildcard { Value::Null } else { args["itemId"].clone() },
                 "clearAll": clear_all,
+            }))
+        }
+        "subagents" => {
+            let op = args["op"].as_str().unwrap_or("list");
+            match op {
+                "list" => Ok(json!({
+                    "type": "agent.provider_subagents.list.request",
+                    "token": token,
+                })),
+                "delete" | "cleanup" => {
+                    let single = args["subagentId"]
+                        .as_str()
+                        .or_else(|| args["itemId"].as_str())
+                        .or_else(|| args["workerId"].as_str());
+                    let wildcard = single == Some("*");
+                    let ids = if args["subagentIds"].is_array() {
+                        args["subagentIds"].clone()
+                    } else if args["workerIds"].is_array() {
+                        args["workerIds"].clone()
+                    } else {
+                        Value::Null
+                    };
+                    let clear_all = args["all"] == true
+                        || args["clearAll"] == true
+                        || wildcard
+                        || (op == "cleanup" && single.is_none() && ids.is_null());
+                    Ok(json!({
+                        "type": "agent.provider_subagents.delete.request",
+                        "token": token,
+                        "subagentId": if wildcard { Value::Null } else { json!(single) },
+                        "subagentIds": ids,
+                        "all": clear_all,
+                        "force": args["force"].as_bool().unwrap_or(false),
+                    }))
+                }
+                other => Err(format!("Unsupported subagents op: {other}")),
+            }
+        }
+        "subagents_list" => Ok(json!({
+            "type": "agent.provider_subagents.list.request",
+            "token": token,
+        })),
+        "subagents_delete" => {
+            let single = args["subagentId"]
+                .as_str()
+                .or_else(|| args["itemId"].as_str())
+                .or_else(|| args["workerId"].as_str());
+            let wildcard = single == Some("*");
+            let ids = if args["subagentIds"].is_array() {
+                args["subagentIds"].clone()
+            } else if args["workerIds"].is_array() {
+                args["workerIds"].clone()
+            } else {
+                Value::Null
+            };
+            let clear_all = args["all"] == true || args["clearAll"] == true || wildcard;
+            Ok(json!({
+                "type": "agent.provider_subagents.delete.request",
+                "token": token,
+                "subagentId": if wildcard { Value::Null } else { json!(single) },
+                "subagentIds": ids,
+                "all": clear_all,
+                "force": args["force"].as_bool().unwrap_or(false),
             }))
         }
         _ => Err(format!("Unsupported action: {action}")),

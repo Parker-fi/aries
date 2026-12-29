@@ -22,7 +22,7 @@ import { Icon } from '@/components/Icon'
 import { ProviderMark } from '@/components/ProviderMark'
 import { rowLongPress, SwipeRow } from '@/components/SwipeRow'
 import { WorkingMark } from '@/components/WorkingMark'
-import { stopBackground, useChat } from '@/features/chat/store'
+import { cleanupSettledSubagents, deleteSubagent, stopBackground, useChat } from '@/features/chat/store'
 import { useSettings } from '@/features/settings/store'
 import { session, useApp } from '@/lib/app'
 import { t, tf, useZh } from '@/lib/i18n'
@@ -110,6 +110,7 @@ export function CollabOverviewSheet({ agentId }: { agentId: string }) {
   const statsLabel = formatOrchStats(agent.orchStats)
   const activeChildren = unified.all.filter((c) => isChildRunning(c) || isChildWaiting(c))
   const settledChildren = unified.all.filter((c) => !isChildRunning(c) && !isChildWaiting(c))
+  const settledNativeCount = settledChildren.filter((c) => c.kind === 'native').length
   const empty = unified.totalCount === 0 && boardItems.length === 0 && !squad.paused && squad.queuedCount === 0
 
   return (
@@ -239,12 +240,29 @@ export function CollabOverviewSheet({ agentId }: { agentId: string }) {
 
       {settledChildren.length > 0 && (
         <View className="gap-2">
-          <View className="flex-row items-center gap-2 px-1">
+          <View className="flex-row items-center justify-between px-1">
             <Text className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               {activeChildren.length > 0
                 ? `${t('Completed')} · ${settledChildren.length}`
                 : tf('Sub-agents · {}', settledChildren.length)}
             </Text>
+            {settledNativeCount > 0 && (
+              <Pressable
+                hitSlop={6}
+                onPress={() => {
+                  Alert.alert(t('Clear completed'), t('Remove all completed sub-agents for this conversation?'), [
+                    { text: t('Cancel'), style: 'cancel' },
+                    {
+                      text: t('Remove'),
+                      style: 'destructive',
+                      onPress: () => void cleanupSettledSubagents(agent.id),
+                    },
+                  ])
+                }}
+              >
+                <Text className="text-xs font-medium text-destructive">{t('Clear completed')}</Text>
+              </Pressable>
+            )}
           </View>
           <View className="overflow-hidden rounded-2xl bg-card">
             {settledChildren.map((child, idx) =>
@@ -336,10 +354,18 @@ const NativeSubagentOverviewRow = memo(function NativeSubagentOverviewRow({
   const badge = childDistinctBadge(child, parent.provider, nameFormat)
   const metaParts = [modelLabel, canceled ? t('Stopped') : t('Read-only')].filter(Boolean)
 
-  return (
+  const confirmDelete = () => {
+    Alert.alert(t('Remove sub-agent'), displayName, [
+      { text: t('Cancel'), style: 'cancel' },
+      { text: t('Remove'), style: 'destructive', onPress: () => void deleteSubagent(parent.id, sub.id) },
+    ])
+  }
+
+  const row = (
     <Pressable
       onPress={() => onOpen(sub.id)}
-      className={`flex-row items-center gap-3 px-3.5 py-3 active:bg-accent ${bordered ? 'border-t border-border' : ''}`}
+      onLongPress={running ? undefined : rowLongPress}
+      className={`flex-row items-center gap-3 bg-card px-3.5 py-3 active:bg-accent ${bordered ? 'border-t border-border' : ''}`}
     >
       <Icon
         sf={origin.nativeKind === 'swarm' ? 'person.2' : 'cpu'}
@@ -397,6 +423,23 @@ const NativeSubagentOverviewRow = memo(function NativeSubagentOverviewRow({
       )}
       <Icon sf="chevron.right" md="chevron-right" size={12} color="faint" />
     </Pressable>
+  )
+
+  if (running) return row
+
+  return (
+    <SwipeRow
+      trailing={[
+        {
+          label: t('Remove'),
+          icon: { sf: 'trash.fill', md: 'delete' },
+          tone: 'bg-destructive',
+          run: confirmDelete,
+        },
+      ]}
+    >
+      {row}
+    </SwipeRow>
   )
 })
 

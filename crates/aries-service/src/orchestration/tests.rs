@@ -34,7 +34,8 @@ fn mcp_tool_schema_stays_well_under_1kb_antigravity_limit() {
             "apply",
             "cleanup",
             "cancel",
-            "board"
+            "board",
+            "subagents"
         ]
     );
     let desc = schema["description"].as_str().unwrap().to_ascii_lowercase();
@@ -1200,6 +1201,7 @@ fn mcp_schema_stays_compact_and_includes_apply_and_cleanup() {
         .collect();
     assert!(actions.contains(&"apply"));
     assert!(actions.contains(&"cleanup"));
+    assert!(actions.contains(&"subagents"));
     assert_eq!(
         schema["inputSchema"]["properties"]["force"]["type"],
         "boolean"
@@ -1218,6 +1220,38 @@ fn readonly_policy_allows_echo_and_regex_sed_while_blocking_writes() {
     assert!(is_safe_readonly_shell(
         r#"ls -d node_modules/foo 2>/dev/null || echo "NOT INSTALLED""#
     ));
+    assert!(is_safe_aries_orch_cli("aries subagent list --json"));
+    assert!(is_safe_aries_orch_cli("aries subagent delete --all --json"));
+    assert_eq!(
+        mcp_call_request("tok-s", &json!({"action": "subagents", "op": "list"})).unwrap(),
+        json!({"type": "agent.provider_subagents.list.request", "token": "tok-s"})
+    );
+    assert_eq!(
+        mcp_call_request(
+            "tok-s",
+            &json!({"action": "subagents", "op": "delete", "itemId": "call-1"})
+        )
+        .unwrap(),
+        json!({
+            "type": "agent.provider_subagents.delete.request",
+            "token": "tok-s",
+            "subagentId": "call-1",
+            "subagentIds": Value::Null,
+            "all": false,
+            "force": false
+        })
+    );
+    assert_eq!(
+        mcp_call_request("tok-s", &json!({"action": "subagents", "op": "cleanup"})).unwrap(),
+        json!({
+            "type": "agent.provider_subagents.delete.request",
+            "token": "tok-s",
+            "subagentId": Value::Null,
+            "subagentIds": Value::Null,
+            "all": true,
+            "force": false
+        })
+    );
     assert!(is_safe_readonly_shell(
         r#"cd /tmp/diffs && sed -n '/diff --git a\/foo.ts/,$p' review.diff | sed -n '1,200p'"#
     ));

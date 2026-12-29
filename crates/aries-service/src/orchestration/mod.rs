@@ -711,7 +711,7 @@ pub(crate) fn is_ancestor(state: &State, agent_id: &str, candidate_ancestor: &st
 }
 
 /// Finds the active (non-archived) agent owning `token`.
-fn agent_by_token(state: &State, token: &str) -> Result<String, String> {
+pub(crate) fn agent_by_token(state: &State, token: &str) -> Result<String, String> {
     if token.trim().is_empty() {
         return Err("Missing agent token".into());
     }

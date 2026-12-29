@@ -7,7 +7,9 @@ import { scrollFindRangeIntoView } from './Find'
 import { selectedTextIn, subscribeSelectionChange } from './MessageActions'
 import {
   capRecord,
+  cleanupSettledSubagents,
   commandsKey,
+  deleteSubagent,
   keepSent,
   loadAgentWork,
   loadCommands,
@@ -819,5 +821,44 @@ describe('waiting on workers queueing', () => {
     const items = useConversation.getState().subTimelines[subTimelineKey('live', 'sub-1')]?.items ?? []
     expect(items).toHaveLength(1)
     expect(items[0]?.kind === 'assistant' && items[0].text).toBe('fresh')
+  })
+
+  it('removes native sub-agents via deleteSubagent and cleanupSettledSubagents and clears openSub', async () => {
+    const req = vi.spyOn(client, 'request').mockImplementation(async (type, payload) => {
+      if (type === 'agent.provider_subagents.delete.request') {
+        if ((payload as { all?: boolean }).all) {
+          return { parentAgentId: 'p1', deletedIds: ['s2'], skippedRunningIds: ['s3'], remaining: 1 }
+        }
+        return { parentAgentId: 'p1', deletedIds: ['s1'], skippedRunningIds: [], remaining: 2 }
+      }
+      return {}
+    })
+
+    useConversation.setState({
+      subagents: {
+        p1: [
+          { id: 's1', parentId: 'p1', title: 'Done 1', subtitle: 'self', status: 'completed' },
+          { id: 's2', parentId: 'p1', title: 'Done 2', subtitle: 'self', status: 'canceled' },
+          { id: 's3', parentId: 'p1', title: 'Live', subtitle: 'self', status: 'running' },
+        ],
+      },
+      subTimelines: {
+        [subTimelineKey('p1', 's1')]: { items: [], loading: false },
+        [subTimelineKey('p1', 's2')]: { items: [], loading: false },
+      },
+      openSub: { parentId: 'p1', id: 's1' },
+    })
+
+    expect(await deleteSubagent('p1', 's1')).toBe(true)
+    expect(useConversation.getState().subagents.p1?.map((s) => s.id)).toEqual(['s2', 's3'])
+    expect(useConversation.getState().openSub).toBeNull()
+    expect(useConversation.getState().subTimelines[subTimelineKey('p1', 's1')]).toBeUndefined()
+
+    expect(await cleanupSettledSubagents('p1')).toBe(1)
+    expect(useConversation.getState().subagents.p1?.map((s) => s.id)).toEqual(['s3'])
+    expect(req).toHaveBeenCalledWith('agent.provider_subagents.delete.request', {
+      parentAgentId: 'p1',
+      all: true,
+    })
   })
 })

@@ -28,6 +28,7 @@ import {
   isImageMime,
   type Queued,
   removeQueued,
+  removeSubagents,
   type RewindMode,
   type SlashCommand,
   type Subagent,
@@ -868,6 +869,7 @@ export const subTimelineKey = (parentId: string, id: string): string => `${paren
 
 const subagentLoadGen = new Map<string, number>()
 const subagentPendingUpserts = new Map<string, Map<string, Subagent>>()
+const subagentPendingRemovals = new Map<string, Set<string>>()
 const backgroundLoadGen = new Map<string, number>()
 const subTimelineLoadGen = new Map<string, number>()
 const subTimelineInFlight = new Set<string>()
@@ -876,23 +878,30 @@ export function loadAgentWork(agentId: string): void {
   const gen = (subagentLoadGen.get(agentId) ?? 0) + 1
   subagentLoadGen.set(agentId, gen)
   const pending = new Map<string, Subagent>()
+  const pendingRemovals = new Set<string>()
   subagentPendingUpserts.set(agentId, pending)
+  subagentPendingRemovals.set(agentId, pendingRemovals)
   client
     .request('agent.provider_subagents.list.request', { parentAgentId: agentId })
     .then((p) => {
       if (subagentLoadGen.get(agentId) !== gen) return
       subagentPendingUpserts.delete(agentId)
+      subagentPendingRemovals.delete(agentId)
       let list = uniqueBy(
         Array.isArray(p.subagents) ? p.subagents.map(subagentOf).filter((s): s is Subagent => !!s) : [],
         (s) => s.id,
       )
+      if (pendingRemovals.size > 0) list = removeSubagents(list, [...pendingRemovals])
       for (const liveSub of pending.values()) {
         list = upsertSubagent(list, liveSub)
       }
       set((s) => ({ subagents: { ...s.subagents, [agentId]: list } }))
     })
     .catch(() => {
-      if (subagentLoadGen.get(agentId) === gen) subagentPendingUpserts.delete(agentId)
+      if (subagentLoadGen.get(agentId) === gen) {
+        subagentPendingUpserts.delete(agentId)
+        subagentPendingRemovals.delete(agentId)
+      }
     })
   const bgGen = (backgroundLoadGen.get(agentId) ?? 0) + 1
   backgroundLoadGen.set(agentId, bgGen)
@@ -905,15 +914,85 @@ export function loadAgentWork(agentId: string): void {
     .catch(() => {})
 }
 
+function applySubagentRemovals(parentId: string, ids: readonly string[]): void {
+  if (!parentId || !ids.length) return
+  const gone = new Set(ids)
+  const upserts = subagentPendingUpserts.get(parentId)
+  const removals = subagentPendingRemovals.get(parentId)
+  for (const id of gone) {
+    upserts?.delete(id)
+    removals?.add(id)
+  }
+  set((s) => {
+    const nextSubs = removeSubagents(s.subagents[parentId], ids)
+    const nextTimelines = { ...s.subTimelines }
+    for (const id of gone) delete nextTimelines[subTimelineKey(parentId, id)]
+    const openSub = s.openSub && s.openSub.parentId === parentId && gone.has(s.openSub.id) ? null : s.openSub
+    return {
+      subagents: { ...s.subagents, [parentId]: nextSubs },
+      subTimelines: nextTimelines,
+      openSub,
+    }
+  })
+}
+
 onServiceEvent('agent.provider_subagents.update', (payload) => {
+  if (payload.kind === 'remove') {
+    const parentId = typeof payload.parentAgentId === 'string' ? payload.parentAgentId : ''
+    const ids = Array.isArray(payload.subagentIds)
+      ? payload.subagentIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : []
+    applySubagentRemovals(parentId, ids)
+    return
+  }
   if (payload.kind !== 'upsert') return
   const sub = subagentOf(payload.subagent)
   if (!sub?.parentId) return
+  subagentPendingRemovals.get(sub.parentId)?.delete(sub.id)
   subagentPendingUpserts.get(sub.parentId)?.set(sub.id, sub)
   set((s) => ({ subagents: { ...s.subagents, [sub.parentId]: upsertSubagent(s.subagents[sub.parentId], sub) } }))
   const open = get().openSub
   if (open?.parentId === sub.parentId && open.id === sub.id) void loadSubTimeline(sub.parentId, sub.id, true)
 })
+
+export async function deleteSubagent(parentId: string, subagentId: string, force = false): Promise<boolean> {
+  try {
+    const res = await client.request('agent.provider_subagents.delete.request', {
+      parentAgentId: parentId,
+      subagentId,
+      force,
+    })
+    const deleted = Array.isArray(res.deletedIds)
+      ? res.deletedIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : [subagentId]
+    applySubagentRemovals(parentId, deleted)
+    notify(t('Sub-agent removed'))
+    return true
+  } catch (error) {
+    failed(t('Could not remove sub-agent'))(error)
+    return false
+  }
+}
+
+export async function cleanupSettledSubagents(parentId: string): Promise<number> {
+  try {
+    const res = await client.request('agent.provider_subagents.delete.request', {
+      parentAgentId: parentId,
+      all: true,
+    })
+    const deleted = Array.isArray(res.deletedIds)
+      ? res.deletedIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : []
+    if (deleted.length > 0) {
+      applySubagentRemovals(parentId, deleted)
+      notify(tf(deleted.length === 1 ? 'Removed {} sub-agent' : 'Removed {} sub-agents', deleted.length))
+    }
+    return deleted.length
+  } catch (error) {
+    failed(t('Could not remove sub-agent'))(error)
+    return 0
+  }
+}
 
 onServiceEvent('agent.background_work.update', (payload) => {
   const agentId = typeof payload.agentId === 'string' ? payload.agentId : ''

@@ -919,3 +919,110 @@ fn append_stamps_at_on_tool_call_and_assistant_message_but_not_reasoning() {
 
     assert_eq!(items[3]["at"], "2026-01-01T00:00:00Z");
 }
+
+#[test]
+fn provider_subagents_delete_handles_single_bulk_tombstone_and_reactivation() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut state = State::default();
+    state.agents.insert(
+        "parent-1".into(),
+        json!({
+            "id": "parent-1",
+            "provider": "antigravity",
+            "status": "idle",
+            "cwd": home.display().to_string(),
+            "archivedAt": Value::Null,
+            "agentToken": "tok-parent-1",
+        }),
+    );
+    state.subagents.insert(
+        "parent-1".into(),
+        vec![
+            json!({"id": "sub-done", "parentAgentId": "parent-1", "status": "completed", "title": "Done", "conversationId": "cid-done"}),
+            json!({"id": "sub-canceled", "parentAgentId": "parent-1", "status": "canceled", "title": "Canceled"}),
+        ],
+    );
+    let mut host = Host::new(home.to_owned(), state).unwrap();
+    host.subagent(
+        "parent-1",
+        &json!({"id": "sub-running", "status": "running", "title": "Running"}),
+    );
+    let mut events = host.events.subscribe();
+
+    assert_eq!(
+        resolve_subagent_parent(&host.state, &json!({"token": "tok-parent-1"})).unwrap(),
+        "parent-1"
+    );
+    assert!(
+        resolve_subagent_parent(
+            &host.state,
+            &json!({"token": "tok-parent-1", "parentAgentId": "other"})
+        )
+        .is_err()
+    );
+
+    assert!(
+        host.delete_provider_subagents("parent-1", &["sub-running".into()], false, false)
+            .is_err()
+    );
+    assert!(
+        host.delete_provider_subagents("parent-1", &["missing".into()], false, false)
+            .is_err()
+    );
+
+    let single = host
+        .delete_provider_subagents("parent-1", &["sub-done".into()], false, false)
+        .unwrap();
+    assert_eq!(single["deletedIds"], json!(["sub-done"]));
+    assert_eq!(single["remaining"], 2);
+    assert!(host.is_subagent_dismissed("parent-1", "sub-done", Some("cid-done")));
+
+    let ev: Value = serde_json::from_str(events.try_recv().unwrap().text.as_str()).unwrap();
+    assert_eq!(ev["message"]["type"], "agent.provider_subagents.update");
+    assert_eq!(ev["message"]["payload"]["kind"], "remove");
+    assert_eq!(ev["message"]["payload"]["parentAgentId"], "parent-1");
+    assert_eq!(ev["message"]["payload"]["subagentIds"], json!(["sub-done"]));
+
+    host.subagent(
+        "parent-1",
+        &json!({"id": "sub-done", "status": "completed", "title": "Stale", "conversationId": "cid-done"}),
+    );
+    assert_eq!(host.state.subagents["parent-1"].len(), 2);
+
+    host.subagent(
+        "parent-1",
+        &json!({"id": "sub-done", "status": "running", "title": "Resumed", "conversationId": "cid-done"}),
+    );
+    assert!(!host.is_subagent_dismissed("parent-1", "sub-done", Some("cid-done")));
+    assert_eq!(host.state.subagents["parent-1"].len(), 3);
+
+    let bulk = host
+        .delete_provider_subagents("parent-1", &[], true, false)
+        .unwrap();
+    assert_eq!(bulk["deletedIds"], json!(["sub-canceled"]));
+    assert_eq!(
+        bulk["skippedRunningIds"],
+        json!(["sub-running", "sub-done"])
+    );
+    assert_eq!(bulk["remaining"], 2);
+
+    let forced = host
+        .delete_provider_subagents("parent-1", &[], true, true)
+        .unwrap();
+    assert_eq!(forced["deletedIds"], json!(["sub-running", "sub-done"]));
+    assert_eq!(forced["remaining"], 0);
+    assert!(!host.state.subagents.contains_key("parent-1"));
+
+    let reloaded = State::load(home).unwrap();
+    assert!(reloaded.subagents.get("parent-1").is_none());
+    assert!(
+        reloaded
+            .dismissed_subagents
+            .get("parent-1")
+            .is_some_and(|ids| ids.contains(&"cid-done".to_owned()))
+    );
+
+    host.forget(&["parent-1".into()]).unwrap();
+    assert!(!host.state.dismissed_subagents.contains_key("parent-1"));
+}

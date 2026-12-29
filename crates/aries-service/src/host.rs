@@ -2246,6 +2246,7 @@ impl Host {
             let started = format!("{agent}/");
             self.state.agents.remove(agent);
             self.state.subagents.remove(agent);
+            self.state.dismissed_subagents.remove(agent);
             self.state.inbox.remove(agent);
             self.drop_session(agent);
             self.stopping.remove(agent);
@@ -2308,8 +2309,20 @@ impl Host {
             return;
         };
         let mut changed = false;
+        let dismissed: HashSet<String> = self
+            .state
+            .dismissed_subagents
+            .get(agent)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
         let list = self.state.subagents.entry(agent.to_owned()).or_default();
         for member in roster.members {
+            let disk_id = format!("swarm:{}", member.conversation_id);
+            if dismissed.contains(&member.conversation_id) || dismissed.contains(&disk_id) {
+                continue;
+            }
             let expected_title = format!("@{}", member.name);
             let suffix = format!(":{}", member.name);
             let existing = list.iter_mut().find(|s| {
@@ -2512,12 +2525,143 @@ impl Host {
         crate::history::claude_pictures(settings, session, message)
     }
 
+    fn is_subagent_dismissed(&self, agent: &str, id: &str, conversation_id: Option<&str>) -> bool {
+        let Some(dismissed) = self.state.dismissed_subagents.get(agent) else {
+            return false;
+        };
+        dismissed.iter().any(|entry| {
+            entry == id || conversation_id.is_some_and(|cid| !cid.is_empty() && entry == cid)
+        })
+    }
+
+    fn undismiss_subagent(&mut self, agent: &str, id: &str, conversation_id: Option<&str>) {
+        if let Some(dismissed) = self.state.dismissed_subagents.get_mut(agent) {
+            dismissed.retain(|entry| {
+                entry != id && !conversation_id.is_some_and(|cid| !cid.is_empty() && entry == cid)
+            });
+            if dismissed.is_empty() {
+                self.state.dismissed_subagents.remove(agent);
+            }
+        }
+    }
+
+    fn delete_provider_subagents(
+        &mut self,
+        parent: &str,
+        requested_ids: &[String],
+        all: bool,
+        force: bool,
+    ) -> Result<Value, String> {
+        self.sync_antigravity_subagents_from_disk(parent);
+        if !all && requested_ids.is_empty() {
+            return Err("Specify subagentId, subagentIds, or all: true".into());
+        }
+        let current = self
+            .state
+            .subagents
+            .get(parent)
+            .cloned()
+            .unwrap_or_default();
+        if !all {
+            for req_id in requested_ids {
+                let Some(entry) = current
+                    .iter()
+                    .find(|s| s["id"].as_str() == Some(req_id.as_str()))
+                else {
+                    return Err(format!("Sub-agent '{req_id}' not found"));
+                };
+                if entry["status"].as_str() == Some("running") && !force {
+                    return Err(format!(
+                        "Sub-agent '{req_id}' is still running; stop it first or pass force: true"
+                    ));
+                }
+            }
+        }
+
+        let target_set: HashSet<&str> = requested_ids.iter().map(String::as_str).collect();
+        let mut deleted_ids: Vec<String> = Vec::new();
+        let mut skipped_running_ids: Vec<String> = Vec::new();
+        let mut dismissed_keys: Vec<String> = Vec::new();
+        let mut kept: Vec<Value> = Vec::with_capacity(current.len());
+
+        for entry in current {
+            let id = entry["id"].as_str().unwrap_or_default().to_owned();
+            let running = entry["status"].as_str() == Some("running");
+            let selected = all || target_set.contains(id.as_str());
+            if selected {
+                if running && !force {
+                    skipped_running_ids.push(id);
+                    kept.push(entry);
+                    continue;
+                }
+                if !id.is_empty() {
+                    deleted_ids.push(id.clone());
+                    dismissed_keys.push(id);
+                }
+                if let Some(cid) = entry["conversationId"].as_str().filter(|s| !s.is_empty()) {
+                    dismissed_keys.push(cid.to_owned());
+                }
+            } else {
+                kept.push(entry);
+            }
+        }
+
+        let remaining = kept.len();
+        if !deleted_ids.is_empty() {
+            if kept.is_empty() {
+                self.state.subagents.remove(parent);
+            } else {
+                self.state.subagents.insert(parent.to_owned(), kept);
+            }
+            let dismissed = self
+                .state
+                .dismissed_subagents
+                .entry(parent.to_owned())
+                .or_default();
+            for key in dismissed_keys {
+                if !dismissed.contains(&key) {
+                    dismissed.push(key);
+                }
+            }
+            for id in &deleted_ids {
+                let key = format!("{parent}/{id}");
+                self.timelines.remove(&key);
+                self.timeline_lru.remove(&key);
+                self.dirty_timelines.remove(&key);
+            }
+            self.persist().map_err(|error| error.to_string())?;
+            self.publish(
+                "agent.provider_subagents.update",
+                json!({
+                    "kind": "remove",
+                    "parentAgentId": parent,
+                    "subagentIds": deleted_ids,
+                }),
+            );
+        }
+
+        Ok(json!({
+            "parentAgentId": parent,
+            "deletedIds": deleted_ids,
+            "skippedRunningIds": skipped_running_ids,
+            "remaining": remaining,
+        }))
+    }
+
     /// Adds what is `known` of an agent `agent` started to what was,
     /// and tells clients.
     fn subagent(&mut self, agent: &str, known: &Value) {
         let Some(id) = known["id"].as_str() else {
             return;
         };
+        let cid = known["conversationId"].as_str().filter(|s| !s.is_empty());
+        if self.is_subagent_dismissed(agent, id, cid) {
+            if known["status"].as_str() == Some("running") {
+                self.undismiss_subagent(agent, id, cid);
+            } else {
+                return;
+            }
+        }
         let started = self.state.subagents.entry(agent.to_owned()).or_default();
         let at = started
             .iter()
@@ -5318,6 +5462,26 @@ fn archive_workspace_agents(
 
 /// `made`: the worktree checked out for the workspace this request
 /// creates, when it asks for one (`create`).
+fn resolve_subagent_parent(state: &State, request: &Value) -> Result<String, String> {
+    if let Some(tok) = request["token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let caller = crate::orchestration::agent_by_token(state, tok)?;
+        if let Some(explicit) = request["parentAgentId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && explicit != caller
+        {
+            return Err("parentAgentId does not match authenticated agent token".into());
+        }
+        return Ok(caller);
+    }
+    text(request, "parentAgentId").map(str::to_owned)
+}
+
 fn answer(shared: &Shared, request: &Value, mut made: Option<Value>) -> Result<Value, String> {
     let mut host = shared.borrow_mut();
     let kind = text(request, "type")?;
@@ -5630,10 +5794,36 @@ fn answer(shared: &Shared, request: &Value, mut made: Option<Value>) -> Result<V
             json!({"status":"restarting"})
         }
         "agent.provider_subagents.list.request" => {
-            let parent = text(request, "parentAgentId")?;
-            host.sync_antigravity_subagents_from_disk(parent);
-            json!({"parentAgentId":parent,
-                "subagents":host.state.subagents.get(parent).cloned().unwrap_or_default()})
+            let parent = resolve_subagent_parent(&host.state, request)?;
+            host.sync_antigravity_subagents_from_disk(&parent);
+            json!({"parentAgentId": parent,
+                "subagents": host.state.subagents.get(&parent).cloned().unwrap_or_default()})
+        }
+        "agent.provider_subagents.delete.request" => {
+            let parent = resolve_subagent_parent(&host.state, request)?;
+            let all = request["all"].as_bool().unwrap_or(false);
+            let force = request["force"].as_bool().unwrap_or(false);
+            let mut ids: Vec<String> = Vec::new();
+            if let Some(id) = request["subagentId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.push(id.to_owned());
+            }
+            if let Some(arr) = request["subagentIds"].as_array() {
+                for id in arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !ids.iter().any(|existing| existing == id) {
+                        ids.push(id.to_owned());
+                    }
+                }
+            }
+            host.delete_provider_subagents(&parent, &ids, all, force)?
         }
         "agent.provider_subagents.timeline.get.request" => {
             let (parent, started) = (
