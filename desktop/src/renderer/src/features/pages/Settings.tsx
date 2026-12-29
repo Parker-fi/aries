@@ -7,6 +7,7 @@ import {
   CircleArrowUp,
   Copy,
   Eye,
+  EyeOff,
   FlaskConical,
   FolderOpen,
   FolderTree,
@@ -50,6 +51,7 @@ import {
   type SendBehavior,
   type Settings,
   type UpdateEvery,
+  type UsageDisplayMode,
   chiptuneHeard,
   menuBarIconOn,
   notchIslandOn,
@@ -83,6 +85,8 @@ import {
   type SubtaskSortOrder,
 } from '@aries/core/subagents'
 import { Mark } from '../composer/marks'
+import { ProviderMark } from '../ProviderMark'
+import { toggleUsageShown, useFamilyReadings } from '../UsageSummary'
 import { ChildDisplayTitle } from '../orchestration/ChildOrigin'
 import { Markdown } from '../timeline/Markdown'
 import { useHasNotch } from '../island'
@@ -250,6 +254,12 @@ const SEARCH_ITEMS: SearchItem[] = [
   { id: 'theme', tab: 'appearance', label: 'Theme', keywords: 'dark light color accent 主题 深色 浅色 配色' },
   { id: 'language', tab: 'appearance', label: 'Language', keywords: 'english chinese 中文 语言' },
   { id: 'interface-font', tab: 'appearance', label: 'Interface font', keywords: 'typography size mono 字体 字号' },
+  {
+    id: 'usage-summary',
+    tab: 'appearance',
+    label: 'Top bar usage',
+    keywords: 'usage quota limit top bar provider all conversation 用量 额度 顶栏 服务商 全部 对话',
+  },
   { id: 'tool-calls', tab: 'chat', label: 'Tool calls', keywords: 'quiet full stream 工具调用 精简' },
   {
     id: 'turn-duration',
@@ -1708,6 +1718,37 @@ function Appearance() {
               aria-label={t('Compact')}
             />
           </SRow>
+          <SRow
+            id="usage-summary"
+            title={t('Top bar usage')}
+            hint={t('Show remaining quota in the conversation header')}
+          >
+            <Switch
+              checked={s.usageSummary}
+              onCheckedChange={(usageSummary) => updateSettings({ usageSummary })}
+              aria-label={t('Top bar usage')}
+            />
+          </SRow>
+          {s.usageSummary && (
+            <>
+              <SRow
+                id="usage-display-mode"
+                title={t('Top bar usage mode')}
+                hint={t('Show providers used in the current conversation, or always pin all selected providers')}
+              >
+                <Seg<UsageDisplayMode>
+                  label={t('Top bar usage mode')}
+                  value={s.usageDisplayMode}
+                  onChange={(usageDisplayMode) => updateSettings({ usageDisplayMode })}
+                  options={[
+                    { id: 'conversation', label: t('Current chat') },
+                    { id: 'all', label: t('All selected') },
+                  ]}
+                />
+              </SRow>
+              <UsageBarProvidersBlock />
+            </>
+          )}
         </SCard>
       </SSectionAbout>
       <SSectionAbout
@@ -1738,6 +1779,45 @@ function Appearance() {
       {fonts && <FontsDialog mono={fonts === 'mono'} onClose={() => setFonts(null)} />}
       {customizing && <CustomizeDialog onClose={() => setCustomizing(false)} />}
     </>
+  )
+}
+
+function UsageBarProvidersBlock() {
+  const { groups } = useFamilyReadings()
+  const hidden = useSettings((s) => s.hiddenUsage)
+  if (!groups.length) return null
+  return (
+    <SBlock>
+      <div className="flex flex-col gap-0.5">
+        <div className="text-[14px] text-foreground">{t('Shown in top bar')}</div>
+        <div className="text-[12px] leading-snug text-muted-foreground">
+          {t('Click a provider to show or hide its quota in the top bar')}
+        </div>
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        {groups.map((g) => {
+          const shown = !hidden.includes(g.family)
+          return (
+            <button
+              key={g.family}
+              type="button"
+              aria-pressed={shown}
+              onClick={() => toggleUsageShown(g.family)}
+              className={cn(
+                'inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] transition-colors',
+                shown
+                  ? 'border-foreground/20 bg-secondary font-medium text-foreground hover:bg-accent'
+                  : 'border-border/70 bg-transparent text-muted-foreground opacity-70 hover:bg-accent/50 hover:opacity-100',
+              )}
+            >
+              <ProviderMark family={g.family} size={13} />
+              <span>{g.name}</span>
+              {shown ? <Eye className="size-3 text-muted-foreground" /> : <EyeOff className="size-3" />}
+            </button>
+          )
+        })}
+      </div>
+    </SBlock>
   )
 }
 
@@ -2104,6 +2184,14 @@ function CustomizeDialog({ onClose }: { onClose: () => void }) {
                       row(t('Wide width'), <WidePercentControl />, t('Never narrower than Standard'))}
                     {row(t('Compact'), toggle('compact', 'Compact'), t('Tighter rows and gaps: more on screen'))}
                     {row(t('Usage left this week'), toggle('usageSummary', 'Usage left this week'))}
+                    {s.usageSummary &&
+                      row(
+                        t('Top bar usage mode'),
+                        seg('usageDisplayMode', [
+                          ['conversation', 'Current chat'],
+                          ['all', 'All selected'],
+                        ]),
+                      )}
                   </>,
                 )}
                 {group(

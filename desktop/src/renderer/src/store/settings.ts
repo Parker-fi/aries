@@ -17,6 +17,8 @@ import { share } from './share'
 
 export type SendBehavior = 'steer' | 'interrupt' | 'queue'
 
+export type UsageDisplayMode = 'conversation' | 'all'
+
 export type OrchestrationDisplay = 'inline' | 'sidebar-tree'
 
 export type DefaultPermission = 'default' | 'ask' | 'edits' | 'plan' | 'auto' | 'full'
@@ -64,6 +66,7 @@ export interface Settings {
   bubbleRadius: number
   tableZebra: boolean
   usageSummary: boolean
+  usageDisplayMode: UsageDisplayMode
   timestamps: boolean
   radius: number
   composerShape: 'round' | 'soft' | 'square'
@@ -143,6 +146,7 @@ export const defaultSettings: Settings = {
   bubbleRadius: 18,
   tableZebra: false,
   usageSummary: true,
+  usageDisplayMode: 'conversation',
   timestamps: false,
   radius: 8,
   composerShape: 'round',
@@ -255,6 +259,13 @@ function load(): Settings {
       saved.orchestrationDisplay !== 'sidebar-tree'
     ) {
       delete saved.orchestrationDisplay
+    }
+    if (
+      saved.usageDisplayMode !== undefined &&
+      saved.usageDisplayMode !== 'conversation' &&
+      saved.usageDisplayMode !== 'all'
+    ) {
+      delete saved.usageDisplayMode
     }
     if (saved.sidebarTreeMaxVisible !== undefined) {
       saved.sidebarTreeMaxVisible = clampSidebarTreeMaxVisible(saved.sidebarTreeMaxVisible)

@@ -1,4 +1,4 @@
-import { type Agent, providerTrailOf, supervisedWorkersOf } from '@aries/core/model'
+import { type Agent } from '@aries/core/model'
 import { Activity, Check, ChevronDown, ChevronRight, ChevronUp, Eye, EyeOff, RotateCw } from 'lucide-react'
 import { HoverCard } from 'radix-ui'
 import { type ReactNode, useEffect, useState } from 'react'
@@ -6,7 +6,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { t, useZh } from '@/i18n'
 import { cn } from '@/lib/utils'
 import { showPage, useApp } from '@/store/app'
-import { updateSettings, useSettings } from '@/store/settings'
+import { updateSettings, type UsageDisplayMode, useSettings } from '@/store/settings'
 import { ProviderMark } from './ProviderMark'
 import { useLimits } from './composer/bars'
 import { Mark } from './composer/marks'
@@ -20,11 +20,19 @@ import {
   type UsageWindow,
   windowRemainingPct,
 } from './pages/records'
+import {
+  type ActiveProviderInfo,
+  activeProvidersFor,
+  partitionUsageFamilies,
+  type ResolvedUsageFamily,
+  resolveUsageFamilies,
+  selectUsagePillEntries,
+  supervisedWorkersOf,
+} from './usageSummaryModel'
 
 const tone = (left: number) => (left < 10 ? 'text-destructive' : left < 25 ? 'text-warning' : 'text-success')
 const fill = (left: number) => (left < 10 ? 'bg-destructive' : left < 25 ? 'bg-warning' : 'bg-success')
 const BRANDED_FAMILIES = new Set(['claude', 'codex', 'antigravity', 'gemini', 'grok'])
-const MAX_PILL_ITEMS = 3
 
 function timeLeft(secs: number): string {
   const d = Math.floor(secs / 86_400)
@@ -84,43 +92,9 @@ function QuotaReadout({ summary, compact }: { summary: AccountQuotaSummary; comp
   )
 }
 
-interface ActiveProviderInfo {
-  model?: string
-  running: boolean
-  isMain: boolean
-}
-
 const NO_WORKERS: Agent[] = []
 
-function activeProvidersFor(agent: Agent | undefined, supervisedWorkers: Agent[]): Map<string, ActiveProviderInfo> {
-  const map = new Map<string, ActiveProviderInfo>()
-  if (!agent) return map
-  const add = (provider: string | undefined, info: ActiveProviderInfo) => {
-    if (!provider) return
-    const prev = map.get(provider)
-    if (!prev) map.set(provider, info)
-    else if (info.running && !prev.running) map.set(provider, { ...prev, running: true })
-  }
-  const isBusy = (status: string) => status === 'running' || status === 'initializing'
-  add(agent.provider, { model: agent.model, running: isBusy(agent.status), isMain: true })
-
-  const workers = [...supervisedWorkers].sort((a, b) => {
-    const rb = isBusy(b.status) ? 1 : 0
-    const ra = isBusy(a.status) ? 1 : 0
-    if (rb !== ra) return rb - ra
-    return b.updatedAt.localeCompare(a.updatedAt)
-  })
-  for (const w of workers) {
-    add(w.provider, { model: w.model, running: isBusy(w.status), isMain: false })
-  }
-
-  for (const item of [...providerTrailOf(agent)].reverse()) {
-    add(item.provider, { model: item.model, running: false, isMain: false })
-  }
-  return map
-}
-
-function useFamilyReadings(): { groups: UsageFamilyGroup[]; now: number } {
+export function useFamilyReadings(): { groups: UsageFamilyGroup[]; now: number } {
   const [, tick] = useState(0)
   const agents = useApp((s) => s.providers)
   useEffect(() => {
@@ -143,7 +117,7 @@ function useFamilyReadings(): { groups: UsageFamilyGroup[]; now: number } {
   return { groups, now }
 }
 
-function toggleShown(id: string) {
+export function toggleUsageShown(id: string): void {
   const hidden = useSettings.getState().hiddenUsage
   updateSettings({ hiddenUsage: hidden.includes(id) ? hidden.filter((x) => x !== id) : [...hidden, id] })
 }
@@ -211,13 +185,6 @@ function AccountWindows({
   )
 }
 
-interface ResolvedFamily {
-  group: UsageFamilyGroup
-  focused: ProviderUsage
-  summary: AccountQuotaSummary
-  activeIds: string[]
-}
-
 function FamilySection({
   item,
   now,
@@ -230,7 +197,7 @@ function FamilySection({
   collapsible,
   onCollapse,
 }: {
-  item: ResolvedFamily
+  item: ResolvedUsageFamily
   now: number
   wideLabel: boolean
   hidden: boolean
@@ -304,7 +271,7 @@ function FamilySection({
           aria-label={hidden ? t('Show in top bar') : t('Hide from top bar')}
           title={hidden ? t('Show in top bar') : t('Hide from top bar')}
           aria-pressed={!hidden}
-          onClick={() => toggleShown(g.family)}
+          onClick={() => toggleUsageShown(g.family)}
           data-testid="usage-toggle"
           className="flex size-6 shrink-0 cursor-default items-center justify-center rounded-md text-(--fg-faint) outline-hidden hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent [&_svg]:size-3.5"
         >
@@ -389,18 +356,12 @@ function FamilySection({
   )
 }
 
-interface PillEntry {
-  acct: ProviderUsage
-  family: string
-  familyName: string
-  summary: AccountQuotaSummary
-}
-
 export function UsageSummary({ agent }: { agent?: Agent }) {
   useZh()
   const { groups, now } = useFamilyReadings()
   const supervisedWorkers = useApp(useShallow((s) => (agent ? supervisedWorkersOf(s.agents, agent.id) : NO_WORKERS)))
   const hidden = useSettings((s) => s.hiddenUsage)
+  const mode = useSettings((s) => s.usageDisplayMode)
   const [selectedByFamily, setSelectedByFamily] = useState<Record<string, string>>({})
   const [pickerFamily, setPickerFamily] = useState<string | null>(null)
   const [expandedOthers, setExpandedOthers] = useState<Record<string, boolean>>({})
@@ -415,55 +376,12 @@ export function UsageSummary({ agent }: { agent?: Agent }) {
   if (!groups.length) return null
 
   const activeMap = activeProvidersFor(agent, supervisedWorkers)
-  const activeOrder = [...activeMap.keys()]
-
-  const resolved: ResolvedFamily[] = groups.map((group) => {
-    const activeIds = group.accounts
-      .filter((a) => activeMap.has(a.id) && accountQuotaSummary(a, now, activeMap.get(a.id)?.model).effective !== null)
-      .map((a) => a.id)
-      .sort((a, b) => activeOrder.indexOf(a) - activeOrder.indexOf(b))
-    const defaultAcct =
-      (activeIds.length ? group.accounts.find((a) => a.id === activeIds[0]) : undefined) ??
-      group.accounts.find((a) => accountQuotaSummary(a, now).effective !== null) ??
-      group.accounts[0]
-    const manualId = selectedByFamily[group.family]
-    const focused = (manualId ? group.accounts.find((a) => a.id === manualId) : undefined) ?? defaultAcct
-    const model = activeMap.get(focused.id)?.model
-    const summary = accountQuotaSummary(focused, now, model)
-    return { group, focused, summary, activeIds }
-  })
-
-  const activeFamilies = resolved.filter((r) => r.activeIds.length > 0)
-  const hasActiveMatch = activeFamilies.length > 0
-  const primaryFamilies = hasActiveMatch ? activeFamilies : resolved
-  const otherFamilies = hasActiveMatch ? resolved.filter((r) => r.activeIds.length === 0) : []
-
-  const allPillEntries: PillEntry[] = hasActiveMatch
-    ? activeOrder.flatMap((providerId) => {
-        const fam = resolved.find((r) => r.group.accounts.some((a) => a.id === providerId))
-        if (!fam || hidden.includes(fam.group.family)) return []
-        const acct = fam.group.accounts.find((a) => a.id === providerId)
-        if (!acct) return []
-        const summary = accountQuotaSummary(acct, now, activeMap.get(acct.id)?.model)
-        if (summary.effective === null) return []
-        return [{ acct, family: fam.group.family, familyName: fam.group.name, summary }]
-      })
-    : resolved
-        .filter((r) => !hidden.includes(r.group.family))
-        .flatMap((r) => {
-          if (r.summary.effective !== null) {
-            return [{ acct: r.focused, family: r.group.family, familyName: r.group.name, summary: r.summary }]
-          }
-          const valid = r.group.accounts.find((a) => accountQuotaSummary(a, now).effective !== null)
-          if (!valid) return []
-          return [
-            { acct: valid, family: r.group.family, familyName: r.group.name, summary: accountQuotaSummary(valid, now) },
-          ]
-        })
-
-  const visiblePillEntries = allPillEntries.slice(0, MAX_PILL_ITEMS)
-  const hasPillOverflow = allPillEntries.length > MAX_PILL_ITEMS
+  const resolved = resolveUsageFamilies(groups, activeMap, selectedByFamily, now)
+  const { primaryFamilies, otherFamilies } = partitionUsageFamilies(resolved, mode)
+  const visiblePillEntries = selectUsagePillEntries(resolved, activeMap, hidden, mode, now)
   const hasGroupedWindows = resolved.some((r) => r.focused.windows.some((w) => !!compactWindowParts(w).group))
+
+  const setMode = (usageDisplayMode: UsageDisplayMode) => updateSettings({ usageDisplayMode })
 
   return (
     <HoverCard.Root
@@ -481,7 +399,7 @@ export function UsageSummary({ agent }: { agent?: Agent }) {
           <button
             type="button"
             aria-label={visiblePillEntries.length ? undefined : t('Usage')}
-            className="flex h-full min-w-0 cursor-default items-center gap-2 overflow-hidden rounded-full px-2.5 outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
+            className="flex h-full min-w-0 cursor-default items-center gap-2 overflow-x-auto overflow-y-hidden rounded-full px-2.5 outline-hidden [scrollbar-width:none] focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-scrollbar]:hidden"
           >
             {!visiblePillEntries.length && (
               <span className="flex shrink-0 items-center gap-1.5 text-[12px] text-muted-foreground [&_svg]:size-3.5">
@@ -509,12 +427,6 @@ export function UsageSummary({ agent }: { agent?: Agent }) {
                 </span>
               )
             })}
-            {hasPillOverflow && (
-              <span className="flex shrink-0 items-center gap-1.5 text-(--fg-faint)" title={t('More')}>
-                <span className="h-3 w-px shrink-0 bg-border/80" />
-                <span className="font-mono text-[11px] leading-none tracking-tight">···</span>
-              </span>
-            )}
           </button>
         </div>
       </HoverCard.Trigger>
@@ -528,6 +440,44 @@ export function UsageSummary({ agent }: { agent?: Agent }) {
           )}
           data-testid="usage-details"
         >
+          {resolved.length > 1 && (
+            <>
+              <div className="flex items-center justify-between gap-2 px-2 py-1">
+                <span className="text-[11px] font-medium text-(--fg-faint)">{t('Top bar')}</span>
+                <div className="inline-flex rounded-md border bg-secondary/60 p-0.5">
+                  <button
+                    type="button"
+                    aria-pressed={mode === 'conversation'}
+                    data-testid="usage-mode-conversation"
+                    onClick={() => setMode('conversation')}
+                    className={cn(
+                      'rounded-[4px] px-2 py-0.5 text-[11px] transition-colors',
+                      mode === 'conversation'
+                        ? 'bg-background font-medium text-foreground shadow-2xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    {t('Current chat')}
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={mode === 'all'}
+                    data-testid="usage-mode-all"
+                    onClick={() => setMode('all')}
+                    className={cn(
+                      'rounded-[4px] px-2 py-0.5 text-[11px] transition-colors',
+                      mode === 'all'
+                        ? 'bg-background font-medium text-foreground shadow-2xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    {t('All selected')}
+                  </button>
+                </div>
+              </div>
+              <div className="mx-1 my-1 h-px bg-border/70" />
+            </>
+          )}
           {primaryFamilies.map((item) => {
             const fam = item.group.family
             return (
@@ -554,6 +504,7 @@ export function UsageSummary({ agent }: { agent?: Agent }) {
               {otherFamilies.map((item) => {
                 const fam = item.group.family
                 const isExpanded = !!expandedOthers[fam]
+                const isHidden = hidden.includes(fam)
                 if (isExpanded) {
                   return (
                     <FamilySection
@@ -561,7 +512,7 @@ export function UsageSummary({ agent }: { agent?: Agent }) {
                       item={item}
                       now={now}
                       wideLabel={hasGroupedWindows}
-                      hidden={hidden.includes(fam)}
+                      hidden={isHidden}
                       activeMap={activeMap}
                       pickerOpen={pickerFamily === fam}
                       onTogglePicker={() => setPickerFamily((prev) => (prev === fam ? null : fam))}
@@ -584,11 +535,15 @@ export function UsageSummary({ agent }: { agent?: Agent }) {
                     type="button"
                     aria-expanded={false}
                     onClick={() => setExpandedOthers((prev) => ({ ...prev, [fam]: true }))}
-                    className="flex h-7 w-full cursor-default items-center gap-1.5 rounded-md px-2 text-left text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    className={cn(
+                      'flex h-7 w-full cursor-default items-center gap-1.5 rounded-md px-2 text-left text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground',
+                      isHidden && 'opacity-65',
+                    )}
                   >
                     <ChevronRight className="size-3 shrink-0 text-(--fg-faint)" />
                     <ProviderMark family={fam} size={13} />
                     <span className="truncate font-medium text-foreground">{g.name}</span>
+                    {isHidden && <EyeOff className="size-3 shrink-0 text-(--fg-faint)" />}
                     <span className="flex-1" />
                     <QuotaReadout summary={item.summary} compact />
                   </button>
