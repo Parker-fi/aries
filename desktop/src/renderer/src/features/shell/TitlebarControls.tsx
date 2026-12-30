@@ -29,11 +29,12 @@ export function TitlebarControls() {
   const beside = useControlsLeft()
   const hidden = useLayout((l) => l.sidebarHidden)
   const width = useLayout((l) => l.sidebarWidth)
-  const focus = useFocus((s) => s.projectId)
-  const project = useApp((s) => (focus ? s.projects[focus]?.name : undefined))
-  const focused = project !== undefined
+  const focusActive = useFocus((s) => s.active)
+  const focusProject = useFocus((s) => s.projectId)
+  const project = useApp((s) => (focusActive && focusProject ? s.projects[focusProject]?.name : undefined))
+  const focused = focusActive
   const left = hidden ? beside : Math.max(beside, width - CONTROLS - 10)
-  const focusLabel = focused ? `${t('Exit focus')} · ${project}` : t('Focus')
+  const focusLabel = focused ? `${t('Exit focus')} · ${project ?? t('All projects')}` : t('Focus')
   return (
     <div
       className="no-drag fixed top-0 z-40 flex h-10 items-center gap-0.5"

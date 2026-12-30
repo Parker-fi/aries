@@ -1,29 +1,48 @@
 import { create } from 'zustand'
 import { type Agent, isSupervisedWorker, type Workspace } from '@aries/core/model'
-import { rowStatus, type RowStatus } from '@aries/core/sidebar'
+import { hiddenRuns, rowStatus, type RowStatus } from '@aries/core/sidebar'
 import { openAgentId, useApp } from './app'
 
-interface Focus {
+export interface Focus {
+  active: boolean
   projectId: string | null
 }
 
 const KEY = 'aries.focus'
 
-function load(): Focus {
+export function parseFocus(raw: string | null): Focus {
   try {
-    const kept = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Partial<Focus> | null
+    const kept = JSON.parse(raw ?? 'null') as Partial<Focus> | null
+    if (kept && typeof kept.active === 'boolean') {
+      return {
+        active: kept.active,
+        projectId: kept.active && typeof kept.projectId === 'string' ? kept.projectId : null,
+      }
+    }
     if (kept && typeof kept.projectId === 'string') {
-      return { projectId: kept.projectId }
+      return { active: true, projectId: kept.projectId }
     }
   } catch {}
-  return { projectId: null }
+  return { active: false, projectId: null }
 }
 
-export const useFocus = create<Focus>(() => (typeof localStorage === 'undefined' ? { projectId: null } : load()))
+function load(): Focus {
+  try {
+    return parseFocus(localStorage.getItem(KEY))
+  } catch {
+    return { active: false, projectId: null }
+  }
+}
+
+export const useFocus = create<Focus>(() =>
+  typeof localStorage === 'undefined' ? { active: false, projectId: null } : load(),
+)
 
 if (typeof localStorage !== 'undefined') {
   useFocus.subscribe((s, prev) => {
-    if (s.projectId !== prev.projectId) localStorage.setItem(KEY, JSON.stringify({ projectId: s.projectId }))
+    if (s.active !== prev.active || s.projectId !== prev.projectId) {
+      localStorage.setItem(KEY, JSON.stringify({ active: s.active, projectId: s.active ? s.projectId : null }))
+    }
   })
 }
 
@@ -32,8 +51,8 @@ export function projectOfAgent(agent: Agent, workspaces: Record<string, Workspac
 }
 
 export function focusedProject(): string | null {
-  const id = useFocus.getState().projectId
-  return id && useApp.getState().projects[id] ? id : null
+  const { active, projectId } = useFocus.getState()
+  return active && projectId && useApp.getState().projects[projectId] ? projectId : null
 }
 
 export function inFocus(agent: Agent | undefined): boolean {
@@ -65,16 +84,20 @@ export function currentProject(): string | undefined {
   return (latest && projectOfAgent(latest, workspaces)) ?? Object.keys(projects)[0]
 }
 
-export function enterFocus(projectId = currentProject()): void {
-  if (projectId) useFocus.setState({ projectId })
+export function enterFocus(projectId: string | null = null): void {
+  useFocus.setState({ active: true, projectId })
+}
+
+export function setFocusProject(projectId: string | null): void {
+  useFocus.setState((s) => (s.active ? { active: true, projectId } : s))
 }
 
 export function exitFocus(): void {
-  useFocus.setState({ projectId: null })
+  useFocus.setState({ active: false, projectId: null })
 }
 
 export function toggleFocus(): void {
-  if (useFocus.getState().projectId) exitFocus()
+  if (useFocus.getState().active) exitFocus()
   else enterFocus()
 }
 
@@ -95,16 +118,26 @@ export interface FocusLists {
 }
 
 export function focusLists(
-  projectId: string,
+  projectId: string | null,
   agents: Record<string, Agent>,
   workspaces: Record<string, Workspace>,
 ): FocusLists {
   const out: FocusLists = { needs: [], running: [], done: [], rest: [] }
-  const top = Object.values(agents)
-    .filter((a) => !a.archived && !isSupervisedWorker(a))
+  const all = Object.values(agents)
+  const hidden = hiddenRuns(all)
+  const top = all
+    .filter(
+      (a) =>
+        !a.archived &&
+        !isSupervisedWorker(a) &&
+        !(a.scheduled && a.workspaceId !== undefined && hidden.has(a.workspaceId)),
+    )
     .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
   for (const a of top) {
-    if (projectOfAgent(a, workspaces) === projectId) out[focusSection(rowStatus(a, agents))].push(a)
+    const ws = a.workspaceId ? workspaces[a.workspaceId] : undefined
+    if (ws?.archiving) continue
+    if (projectId !== null && ws?.projectId !== projectId) continue
+    out[focusSection(rowStatus(a, agents))].push(a)
   }
   return out
 }

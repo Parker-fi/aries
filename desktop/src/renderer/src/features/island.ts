@@ -131,7 +131,7 @@ if (bridge) {
   })
   onLang(schedulePush)
   useLimits.subscribe(schedulePush)
-  useFocus.subscribe((s, prev) => s.projectId !== prev.projectId && schedulePush())
+  useFocus.subscribe((s, prev) => (s.active !== prev.active || s.projectId !== prev.projectId) && schedulePush())
   push()
 
   let on: boolean | null = null

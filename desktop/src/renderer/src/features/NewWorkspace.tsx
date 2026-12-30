@@ -135,7 +135,7 @@ export function NewWorkspace({ projectId }: { projectId?: string }) {
   useEffect(() => {
     if (projectId) setProject(projectId)
   }, [projectId])
-  const focus = useFocus((s) => s.projectId)
+  const focus = useFocus((s) => (s.active ? s.projectId : null))
   useEffect(() => {
     if (focus && projects[focus]) setProject(focus)
   }, [focus, projects])

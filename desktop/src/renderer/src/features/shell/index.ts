@@ -141,7 +141,7 @@ function startAppWide(bridge: AriesBridge): void {
       bridge.setBadge(waiting)
     }
   }
-  useFocus.subscribe((s, prev) => s.projectId !== prev.projectId && setBadge())
+  useFocus.subscribe((s, prev) => (s.active !== prev.active || s.projectId !== prev.projectId) && setBadge())
   useApp.subscribe((state, before) => {
     if (state.agents === before.agents) return
     setBadge()

@@ -20,6 +20,7 @@ import {
   CircleArrowUp,
   CircleDot,
   Cpu,
+  Crosshair,
   Ellipsis,
   Folder,
   FolderOpen,
@@ -180,7 +181,7 @@ import {
 } from './orchestration'
 import { useConversation } from './conversation/store'
 import { StatusMark } from './shell/StatusMark'
-import { focusLists, useFocus } from '@/store/focus'
+import { enterFocus, focusLists, setFocusProject, useFocus } from '@/store/focus'
 
 const NO_SUBS: Subagent[] = []
 const NO_AGENTS: Agent[] = []
@@ -315,7 +316,7 @@ function useCommandHeld(enabled: boolean): boolean {
   return enabled && held
 }
 
-function SidebarNav({ focused }: { focused: string | null }) {
+function SidebarNav({ focused, focusedProjectId }: { focused: boolean; focusedProjectId: string | null }) {
   const navKey = useApp((s) =>
     s.view.kind === 'new' && !s.view.scoped ? 'new' : s.view.kind === 'page' ? `page:${s.view.page}` : '',
   )
@@ -323,7 +324,12 @@ function SidebarNav({ focused }: { focused: string | null }) {
   if (focused) {
     return (
       <div className="px-2 pb-2">
-        <NavItem icon={<Plus />} label={t('New')} active={navKey === 'new'} onClick={() => showNewWorkspace(focused)} />
+        <NavItem
+          icon={<Plus />}
+          label={t('New')}
+          active={navKey === 'new'}
+          onClick={() => (focusedProjectId ? showNewWorkspace(focusedProjectId) : showNewWorkspace())}
+        />
         <NavItem icon={<Search />} label={t('Search')} onClick={() => openPalette(true)} hint="⌘K" />
       </div>
     )
@@ -357,19 +363,26 @@ function SidebarNav({ focused }: { focused: string | null }) {
 }
 
 export const Sidebar = memo(function Sidebar() {
-  const focus = useFocus((s) => s.projectId)
-  const focused = useApp((s) => (focus && s.projects[focus] ? focus : null))
+  const focusActive = useFocus((s) => s.active)
+  const focusProject = useFocus((s) => s.projectId)
+  const focusedProjectId = useApp((s) =>
+    focusActive && focusProject && s.projects[focusProject] ? focusProject : null,
+  )
   useEffect(() => {
     ensureTodoSubscription()
     followComputers()
   }, [])
-  if (focused) {
+  if (focusActive) {
     return (
-      <aside className="flex h-full w-full flex-col text-sidebar-foreground" data-testid="sidebar" data-focus={focused}>
+      <aside
+        className="flex h-full w-full flex-col text-sidebar-foreground"
+        data-testid="sidebar"
+        data-focus={focusedProjectId ?? 'all'}
+      >
         <div className="drag h-10 shrink-0" />
         <HostLine />
-        <SidebarNav focused={focused} />
-        <FocusList projectId={focused} />
+        <SidebarNav focused focusedProjectId={focusedProjectId} />
+        <FocusList projectId={focusedProjectId} />
         <Footer />
       </aside>
     )
@@ -378,7 +391,7 @@ export const Sidebar = memo(function Sidebar() {
     <aside className="flex h-full w-full flex-col text-sidebar-foreground" data-testid="sidebar">
       <div className="drag h-10 shrink-0" />
       <HostLine />
-      <SidebarNav focused={null} />
+      <SidebarNav focused={false} focusedProjectId={null} />
       <ProjectList />
       <Footer />
     </aside>
@@ -392,17 +405,93 @@ const FOCUS_SECTIONS = [
   ['rest', 'Everything else'],
 ] as const
 
-function FocusList({ projectId }: { projectId: string }) {
+function focusProjectName(
+  agent: Agent,
+  workspaces: Record<string, Workspace>,
+  projects: Record<string, Project>,
+): string | undefined {
+  const ws = agent.workspaceId ? workspaces[agent.workspaceId] : undefined
+  if (!ws) return undefined
+  return projects[ws.projectId]?.name || ws.projectName || (ws.projectRoot ? folderName(ws.projectRoot) : undefined)
+}
+
+function FocusList({ projectId }: { projectId: string | null }) {
   const agents = useApp((s) => s.agents)
   const workspaces = useApp((s) => s.workspaces)
+  const projects = useApp((s) => s.projects)
+  const order = useLayout((l) => l.projectOrder)
   const lists = useMemo(() => focusLists(projectId, agents, workspaces), [projectId, agents, workspaces])
+  const orderedProjects = useMemo(() => {
+    const rank = new Map<string, number>()
+    order.forEach((id, idx) => {
+      if (!rank.has(id)) rank.set(id, idx)
+    })
+    return Object.values(projects).sort((a, b) => {
+      const ra = rank.get(a.id) ?? Number.MAX_SAFE_INTEGER
+      const rb = rank.get(b.id) ?? Number.MAX_SAFE_INTEGER
+      return ra - rb || a.name.localeCompare(b.name)
+    })
+  }, [projects, order])
+  const showProjectTag = useMemo(() => {
+    if (projectId !== null) return false
+    const seen = new Set(Object.keys(projects))
+    for (const key of ['needs', 'running', 'done', 'rest'] as const) {
+      for (const a of lists[key]) {
+        const pid = a.workspaceId ? workspaces[a.workspaceId]?.projectId : undefined
+        if (pid) seen.add(pid)
+        if (seen.size > 1) return true
+      }
+    }
+    return seen.size > 1
+  }, [projectId, projects, lists, workspaces])
+  const activeProject = projectId ? projects[projectId] : undefined
   const [restOpen, setRestOpen] = useState(false)
   const [folded, setFolded] = useState<string[]>([])
   const empty = !lists.needs.length && !lists.running.length && !lists.done.length && !lists.rest.length
   return (
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto pb-2" data-testid="focus-list">
+      {(orderedProjects.length > 1 || projectId !== null) && (
+        <div className="mx-2 mb-2 flex items-center" data-testid="focus-scope">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                aria-label={t('Focus scope')}
+                data-testid="focus-scope-trigger"
+                className="flex h-7 w-full items-center gap-1.5 rounded-lg px-2 text-left text-[12px] font-medium text-muted-foreground transition-colors hover:bg-sidebar-accent/60 hover:text-foreground"
+              >
+                {activeProject ? <Folder className="size-3.5 shrink-0" /> : <Layers className="size-3.5 shrink-0" />}
+                <span className="min-w-0 flex-1 truncate">
+                  {activeProject ? activeProject.name : t('All projects')}
+                </span>
+                <ChevronsUpDown className="size-3 shrink-0 text-muted-foreground/70" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="max-h-80 min-w-48 overflow-y-auto">
+              <MenuRow
+                icon={<Layers />}
+                label={t('All projects')}
+                checked={projectId === null}
+                onSelect={() => setFocusProject(null)}
+              />
+              {orderedProjects.length > 0 && <DropdownMenuSeparator />}
+              {orderedProjects.map((p) => (
+                <MenuRow
+                  key={p.id}
+                  icon={<Folder />}
+                  label={p.name}
+                  checked={projectId === p.id}
+                  onSelect={() => setFocusProject(p.id)}
+                />
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      )}
       {empty && (
-        <div className="mx-4 mt-2 text-[12px] text-muted-foreground">{t('No conversations in this project yet')}</div>
+        <div className="mx-4 mt-2 text-[12px] text-muted-foreground">
+          {projectId ? t('No conversations in this project yet') : t('No conversations yet')}
+        </div>
       )}
       {FOCUS_SECTIONS.map(([key, title]) => {
         const list = lists[key]
@@ -415,7 +504,27 @@ function FocusList({ projectId }: { projectId: string }) {
         return (
           <div key={key} className="mb-3" data-testid={`focus-section-${key}`}>
             <SectionHeading title={`${t(title)} · ${list.length}`} folded={isFolded} onToggle={toggle} />
-            {!isFolded && list.map((a) => <ConversationRow key={a.id} agent={a} />)}
+            {!isFolded &&
+              list.map((a) => {
+                const name = showProjectTag ? focusProjectName(a, workspaces, projects) : undefined
+                return (
+                  <ConversationRow
+                    key={a.id}
+                    agent={a}
+                    extra={
+                      name ? (
+                        <span
+                          className="mr-1.5 ml-1 max-w-[72px] shrink-0 truncate text-[11px] text-muted-foreground group-has-focus-visible:hidden group-hover:hidden group-has-[[data-state=open]]:hidden"
+                          title={name}
+                          data-testid="focus-project-tag"
+                        >
+                          {name}
+                        </span>
+                      ) : undefined
+                    }
+                  />
+                )
+              })}
           </div>
         )
       })}
@@ -1342,6 +1451,8 @@ function ProjectGroup({
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
+              <MenuRow icon={<Crosshair />} label={t('Focus this project')} onSelect={() => enterFocus(project.id)} />
+              <DropdownMenuSeparator />
               <MenuRow
                 icon={<Settings2 />}
                 label={t('Project settings')}
