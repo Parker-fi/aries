@@ -169,8 +169,11 @@ export class ServiceClient {
         reject(new ServiceError(t('Not connected to the service')))
         return
       }
+      const link = this.link
+      const sentAt = Date.now()
       const timer = setTimeout(() => {
         this.pending.delete(requestId)
+        if (this.options.pingMs && link && this.link === link && this.heardAt <= sentAt) this.reconnect()
         reject(new ServiceError(tf('{} timed out', type)))
       }, timeoutMs)
       this.pending.set(requestId, { resolve: resolve as (p: Json) => void, reject, timer })

@@ -152,6 +152,90 @@ describe('ServiceClient', () => {
     client.stop()
   })
 
+  it('a request that times out on a link gone silent replaces the link instead of leaving it open', async () => {
+    const links: (Link & { silent: boolean; closedAt?: number })[] = []
+    const client = new ServiceClient(
+      async () => {
+        let listener: (frame: string | Uint8Array) => void = () => {}
+        let end: () => void = () => {}
+        const link: Link & { silent: boolean; closedAt?: number } = {
+          silent: links.length === 0,
+          send(frame) {
+            const parsed = JSON.parse(frame as string) as {
+              type: string
+              message?: { type: string; requestId: string }
+            }
+            const say = (message: unknown) =>
+              void Promise.resolve().then(() => listener(JSON.stringify({ type: 'session', message })))
+            if (parsed.type === 'hello')
+              setTimeout(() => say({ type: 'status', payload: { status: 'server_info' } }), link.silent ? 6000 : 0)
+            else if (link.silent) return
+            else if (parsed.type === 'ping')
+              void Promise.resolve().then(() => listener(JSON.stringify({ type: 'pong' })))
+            else if (parsed.type === 'session' && parsed.message)
+              say({
+                type: `${parsed.message.type}_response`,
+                payload: { requestId: parsed.message.requestId, ok: true },
+              })
+          },
+          onFrame: (l) => (listener = l),
+          close: () => {
+            link.closedAt ??= Date.now()
+            end()
+          },
+          closed: new Promise<void>((resolve) => (end = resolve)),
+        }
+        links.push(link)
+        return opened(link)
+      },
+      { pingMs: 10_000, deadMs: 25_000, graceMs: Infinity },
+    )
+    client.start()
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(client.state.status).toBe('open')
+    const started = Date.now()
+    const answer = client.request('project.list.request')
+    const failed = expect(answer).rejects.toThrow('project.list.request timed out')
+    await vi.advanceTimersByTimeAsync(30_000)
+    await failed
+    expect(links[0].closedAt! - started).toBeLessThanOrEqual(30_000)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(client.state.status).toBe('open')
+    await expect(client.request('project.list.request')).resolves.toMatchObject({ ok: true })
+    client.stop()
+  })
+
+  it('a request that times out while the link still answers leaves the link alone', async () => {
+    let listener: (frame: string | Uint8Array) => void = () => {}
+    let end: () => void = () => {}
+    const link: Link = {
+      send(frame) {
+        const type = (JSON.parse(frame as string) as { type: string }).type
+        if (type === 'hello')
+          void Promise.resolve().then(() =>
+            listener(
+              JSON.stringify({ type: 'session', message: { type: 'status', payload: { status: 'server_info' } } }),
+            ),
+          )
+        if (type === 'ping') void Promise.resolve().then(() => listener(JSON.stringify({ type: 'pong' })))
+      },
+      onFrame: (l) => (listener = l),
+      close: () => end(),
+      closed: new Promise<void>((resolve) => (end = resolve)),
+    }
+    const opens = vi.fn(async () => opened(link))
+    const client = new ServiceClient(opens, { pingMs: 10_000, deadMs: 25_000 })
+    client.start()
+    await vi.advanceTimersByTimeAsync(0)
+    const answer = client.request('slow.request')
+    const failed = expect(answer).rejects.toThrow('slow.request timed out')
+    await vi.advanceTimersByTimeAsync(30_000)
+    await failed
+    expect(client.state.status).toBe('open')
+    expect(opens).toHaveBeenCalledTimes(1)
+    client.stop()
+  })
+
   it('drops an attempt a reconnect made stale', async () => {
     const links: ReturnType<typeof fakeLink>[] = []
     let release: (() => void) | undefined
