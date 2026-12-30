@@ -35,6 +35,7 @@ export interface TurnMeta {
   took?: number
   steps: number
   hasWork: boolean
+  fold?: { open: boolean; leading: boolean }
 }
 
 export function isTrivialTurn(meta: TurnMeta): boolean {
@@ -48,6 +49,11 @@ export interface Group {
   live: boolean
   open: boolean
   dockedSubagents?: boolean
+}
+
+export interface TurnFolds {
+  defaultOpen: boolean
+  overrides: Record<string, boolean>
 }
 
 export type Row =
@@ -113,6 +119,8 @@ export function rowKey(row: Row): string {
 export type ToolDisplay = 'quiet' | 'stream'
 
 export interface FoldOptions {
+  turnFolds?: TurnFolds
+  keepLastTurnOpen?: boolean
   dockedTodos?: boolean
   dockedSubagents?: boolean
   liveSubagents?: boolean
@@ -160,6 +168,7 @@ interface CachedTurn {
   leadMs?: number
   maxMs?: number
   rows: Row[]
+  collapsed?: { meta: TurnMeta; rows: Row[] }
 }
 
 const turnFoldCache = new WeakMap<Item, Map<string, CachedTurn>>()
@@ -178,6 +187,49 @@ function cloneRow(r: Row): Row {
   if (r.kind === 'item') return r.turnMeta ? { ...r, turnMeta: { ...r.turnMeta } } : { ...r }
   if (r.kind === 'subagents') return { ...r }
   return { ...r }
+}
+
+function collapsedTurn(items: Item[], rows: Row[], meta: TurnMeta): CachedTurn['collapsed'] {
+  if (meta.start === meta.body || meta.reply === undefined) return
+  const reply = items[meta.reply]
+  if (reply.kind !== 'assistant' || !reply.text.trim()) return
+  for (let i = meta.end - 1; i >= meta.body; i--) {
+    const item = items[i]
+    if (item.kind === 'retry' && i > meta.reply) return
+    if (item.kind !== 'tool') continue
+    if (isOrchToolFailed(item) || item.error !== undefined) return
+    if (i < meta.reply && item.status === 'completed') break
+  }
+  const shown = rows.filter((row) => {
+    if (row.kind === 'turn-meta') return true
+    if (row.kind !== 'item') return false
+    if (row.index === meta.reply) return true
+    const kind = items[row.index].kind
+    return kind !== 'assistant' && kind !== 'tool' && kind !== 'reasoning' && kind !== 'todo'
+  })
+  if (shown.length < rows.length) return { meta, rows: shown }
+}
+
+function appendTurn(rows: Row[], turn: CachedTurn, placement: TurnDurationPlacement, folds?: TurnFolds): void {
+  if (!folds || !turn.collapsed) {
+    for (const row of turn.rows) rows.push(cloneRow(row))
+    return
+  }
+  const { meta } = turn.collapsed
+  const override = folds.overrides[meta.id]
+  const open = override ?? folds.defaultOpen
+  const leading = !folds.defaultOpen || override !== undefined
+  const top = leading || isTopTurnDuration(placement)
+  const shown = open ? turn.rows : turn.collapsed.rows
+  for (const source of shown) {
+    if (source.kind === 'turn-meta') continue
+    const row = cloneRow(source)
+    if (row.kind === 'item' && row.index === meta.reply) row.turnMeta = { ...meta, fold: { open, leading } }
+    rows.push(row)
+    if (top && row.kind === 'item' && row.index === meta.start) {
+      rows.push({ kind: 'turn-meta', position: 'top', meta: { ...meta, fold: { open, leading } } })
+    }
+  }
 }
 
 function timeRowId(leadItem: Item | undefined, start: number, at: string): string {
@@ -228,13 +280,14 @@ export function foldAs(
     : (idx: number): boolean => hiddenTodo(idx) || isOrchItem(items[idx])
   const placement: TurnDurationPlacement = options?.turnDuration ?? 'bottom-left'
   const settling = options?.settling === true
-  const modeKey = `${display}|${placement}|${dockedSubagents ? 1 : 0}`
+  const modeKey = `${display}|${placement}|${dockedSubagents ? 1 : 0}|${options?.turnFolds ? 1 : 0}`
   let start = 0
   let prevActivityMs: number | undefined
   while (start < items.length) {
     let end = start + 1
     while (end < items.length && !isHumanTurnStart(items[end])) end++
     const isLast = end === items.length
+    const turnFolds = isLast && options?.keepLastTurnOpen ? undefined : options?.turnFolds
     const turnSettling = isLast && settling
     const turnLiveSubagents = isLast && liveSubagents
     const leadItem = items[start]
@@ -271,7 +324,7 @@ export function foldAs(
           rows.push({ kind: 'time', at: cached.leadAt, id: timeRowId(leadItem, start, cached.leadAt) })
         }
       }
-      for (let r = 0; r < cached.rows.length; r++) rows.push(cloneRow(cached.rows[r]))
+      appendTurn(rows, cached, placement, turnFolds)
       if (cached.maxMs !== undefined && (prevActivityMs === undefined || cached.maxMs > prevActivityMs)) {
         prevActivityMs = cached.maxMs
       }
@@ -313,7 +366,7 @@ export function foldAs(
         return val
       }
       const turnRows: Row[] = []
-      turn(
+      const meta = turn(
         items,
         start,
         end,
@@ -329,13 +382,12 @@ export function foldAs(
         placement,
         turnRows,
       )
-      for (let r = 0; r < turnRows.length; r++) rows.push(cloneRow(turnRows[r]))
       let modeMap = byMode
       if (!modeMap) {
         modeMap = new Map()
         turnFoldCache.set(leadItem, modeMap)
       }
-      modeMap.set(modeKey, {
+      const entry: CachedTurn = {
         start,
         end,
         isLast,
@@ -352,7 +404,19 @@ export function foldAs(
         leadMs,
         maxMs,
         rows: turnRows,
-      })
+      }
+      if (
+        options?.turnFolds &&
+        meta &&
+        !turnSettling &&
+        !hasRunningTool &&
+        !subagentsGroup?.hasRunningTool &&
+        !subagentsGroup?.entries.some((entry) => entry.status !== 'completed')
+      ) {
+        entry.collapsed = collapsedTurn(items, turnRows, meta)
+      }
+      modeMap.set(modeKey, entry)
+      appendTurn(rows, entry, placement, turnFolds)
     } else {
       const readChoice = (id: string): boolean | undefined => choice[id]
       turn(
@@ -494,7 +558,7 @@ function turn(
   dockedSubagents: boolean,
   placement: TurnDurationPlacement,
   rows: Row[],
-): void {
+): TurnMeta | undefined {
   let body = start
   const hasHumanLead = isHumanTurnStart(items[start])
   if (hasHumanLead) {
@@ -594,6 +658,13 @@ function turn(
     })
   }
 
+  const finish = () => {
+    emitSettledSubagents()
+    attachBottomMeta()
+    if (!live && !settlingTurn) cards(items, body, end, rows)
+    return broke ? undefined : meta
+  }
+
   if (display === 'quiet') {
     const before = rows.length
     quietRange(items, body, end, running, readChoice, hiddenItem, dockedSubagents, rows)
@@ -620,10 +691,7 @@ function turn(
       }
       rows.splice(at, 0, ...extra)
     }
-    emitSettledSubagents()
-    attachBottomMeta()
-    if (!live && !settlingTurn) cards(items, body, end, rows)
-    return
+    return finish()
   }
 
   const workEnd = finalReply ?? end
@@ -636,10 +704,7 @@ function turn(
   }
   if (first < 0) {
     foldRange(items, body, end, running, readChoice, hiddenItem, dockedSubagents, rows)
-    emitSettledSubagents()
-    attachBottomMeta()
-    if (!live && !settlingTurn) cards(items, body, end, rows)
-    return
+    return finish()
   }
   const firstItem = items[first]
   const firstId = stableItemId(firstItem)
@@ -677,9 +742,7 @@ function turn(
       foldRange(items, finalReply + 1, end, running, readChoice, hiddenItem, dockedSubagents, rows)
     }
   }
-  emitSettledSubagents()
-  attachBottomMeta()
-  if (!live && !settlingTurn) cards(items, body, end, rows)
+  return finish()
 }
 
 const work = (i: Item | undefined) => i?.kind === 'tool' || i?.kind === 'reasoning'
@@ -883,7 +946,9 @@ export function sameTurnMeta(a?: TurnMeta, b?: TurnMeta): boolean {
     a.live === b.live &&
     a.took === b.took &&
     a.steps === b.steps &&
-    a.hasWork === b.hasWork
+    a.hasWork === b.hasWork &&
+    a.fold?.open === b.fold?.open &&
+    a.fold?.leading === b.fold?.leading
   )
 }
 
