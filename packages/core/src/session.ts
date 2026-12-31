@@ -721,6 +721,7 @@ export function createSession(
       if (!refreshIds.has(agentId)) void loadTimeline(agentId, { quiet: true })
     }
     client.request('session.events.set_subscription.request', { events: sessionEvents }).catch(() => {})
+    const openedAs = client.state
     await Promise.all([
       client.request('project.list.request').then((p) => {
         const list = Array.isArray(p.projects) ? p.projects : []
@@ -748,7 +749,9 @@ export function createSession(
         .then(setBoards)
         .catch(() => {}),
     ])
-      .catch(failed('Could not load'))
+      .catch((error) => {
+        if (client.state === openedAs) failed('Could not load')(error)
+      })
       .finally(() => client.state.status === 'open' && set({ loaded: true }))
     loadLabels()
     loadSidebarGroups()

@@ -146,6 +146,53 @@ const mkBoard = (id: string): CollabBoard => ({
 const clientFor = (fake: ReturnType<typeof fakeLink>) =>
   new ServiceClient(async (): Promise<Opened> => ({ link: fake.link, hello: { type: 'hello' }, url: 'x' }))
 
+describe('the first load after connecting', () => {
+  it('on a link that went silent, reconnects and loads again without a load-failure notice', async () => {
+    vi.useFakeTimers()
+    try {
+      const silent = fakeLink()
+      const silentSend = silent.link.send.bind(silent.link)
+      silent.link.send = (frame) => {
+        const parsed = JSON.parse(frame as string) as { type: string }
+        if (parsed.type === 'hello') setTimeout(() => silentSend(frame), 6000)
+      }
+      const healthy = fakeLink()
+      const links = [silent, healthy]
+      const client = new ServiceClient(
+        async (): Promise<Opened> => ({ link: (links.shift() ?? healthy).link, hello: { type: 'hello' }, url: 'x' }),
+        { pingMs: 10_000, deadMs: 25_000, graceMs: Infinity },
+      )
+      const notify = vi.fn()
+      const session = createSession(client, { notify, watching: () => false })
+      session.start()
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(client.state.status).toBe('open')
+      expect(session.store.getState().loaded).toBe(false)
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      await vi.advanceTimersByTimeAsync(10)
+      expect(client.state.status).toBe('open')
+      expect(healthy.requests.map((r) => r.type)).toContain('project.list.request')
+      expect(session.store.getState().loaded).toBe(true)
+      expect(notify).not.toHaveBeenCalled()
+      client.stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('still says so when the service refuses a load over a link that answers', async () => {
+    const fake = fakeLink({ failRequestTypes: { 'project.list.request': 'boom' } })
+    const client = clientFor(fake)
+    const notify = vi.fn()
+    const session = createSession(client, { notify, watching: () => false })
+    session.start()
+    await settle()
+    expect(notify).toHaveBeenCalledWith('Could not load: boom', 'error')
+    client.stop()
+  })
+})
+
 describe('a conversation opened', () => {
   it('with rows kept from before says it is refreshing until the latest ones come', async () => {
     const fake = fakeLink()

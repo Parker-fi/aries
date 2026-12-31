@@ -273,6 +273,7 @@
   "Could not install it: {}": "安装失败：{}",
   "Could not update it: {}": "更新失败：{}",
   "Could not list {}: {}": "无法列出 {}：{}",
+  "Could not load: {}": "加载失败：{}",
   "Could not load earlier messages: {}": "无法加载更早的消息：{}",
   "Could not look for projects: {}": "没能查找项目：{}",
   "Could not make the file": "无法创建文件",
