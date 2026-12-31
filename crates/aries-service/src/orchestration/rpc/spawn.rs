@@ -26,6 +26,25 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+fn default_child_mode(
+    family: &str,
+    parent_mode: &str,
+    parent_rank: u8,
+    same_provider: bool,
+    trusted: bool,
+    has_saved_role: bool,
+) -> String {
+    if !trusted || has_saved_role {
+        provider::offered_mode(family).to_owned()
+    } else if same_provider {
+        parent_mode.to_owned()
+    } else if parent_rank >= 2 {
+        provider::mode_for_rank(family, parent_rank)
+    } else {
+        provider::offered_mode(family).to_owned()
+    }
+}
+
 fn trimmed_opt(value: &Value) -> Option<String> {
     value
         .as_str()
@@ -369,12 +388,15 @@ fn validate_and_reserve_step1(
         Some(_) => parent_family == family,
         None => parent_prov == prov,
     };
-    let default_mode = if same_provider && trusted && agent_role.is_none() {
-        parent_mode
-    } else {
-        provider::offered_mode(family)
-    };
-    let mode = wanted.as_deref().unwrap_or(default_mode);
+    let default_mode = default_child_mode(
+        family,
+        parent_mode,
+        parent_rank,
+        same_provider,
+        trusted,
+        agent_role.is_some(),
+    );
+    let mode = wanted.as_deref().unwrap_or(&default_mode);
     let child_mode = if agent_initiated || (mention && parent_rank == 0) {
         provider::cap_mode(family, Some(mode), parent_rank)
     } else if mention
@@ -382,7 +404,7 @@ fn validate_and_reserve_step1(
         && provider::mode_rank(family, mode) == 4
         && parent_rank < 4
     {
-        default_mode.to_owned()
+        default_mode
     } else {
         provider::mode(family, Some(mode))
     };
@@ -709,5 +731,85 @@ pub(super) async fn handle_spawn(
             .await;
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_child_mode;
+
+    #[test]
+    fn cross_provider_delegation_inherits_elevated_parent_permission_tier() {
+        // Parent in bypassPermissions / full-access (rank 4) inherits rank 4 across providers.
+        assert_eq!(
+            default_child_mode("antigravity", "bypassPermissions", 4, false, true, false),
+            "bypassPermissions"
+        );
+        assert_eq!(
+            default_child_mode("codex", "bypassPermissions", 4, false, true, false),
+            "full-access"
+        );
+        assert_eq!(
+            default_child_mode("claude", "bypassPermissions", 4, false, true, false),
+            "bypassPermissions"
+        );
+        assert_eq!(
+            default_child_mode("claude", "full-access", 4, false, true, false),
+            "bypassPermissions"
+        );
+        assert_eq!(
+            default_child_mode("dsh", "bypassPermissions", 4, false, true, false),
+            "full-access"
+        );
+        assert_eq!(
+            default_child_mode("grok", "bypassPermissions", 4, false, true, false),
+            "bypassPermissions"
+        );
+        assert_eq!(
+            default_child_mode("gemini", "bypassPermissions", 4, false, true, false),
+            "yolo"
+        );
+
+        // Parent in auto (rank 3) or acceptEdits (rank 2) maps across providers without dropping to default.
+        assert_eq!(
+            default_child_mode("antigravity", "auto", 3, false, true, false),
+            "auto"
+        );
+        assert_eq!(
+            default_child_mode("codex", "auto", 3, false, true, false),
+            "auto-review"
+        );
+        assert_eq!(
+            default_child_mode("antigravity", "acceptEdits", 2, false, true, false),
+            "acceptEdits"
+        );
+        assert_eq!(
+            default_child_mode("codex", "acceptEdits", 2, false, true, false),
+            "auto"
+        );
+
+        // Parent below rank 2 keeps offered_mode so agent caps still clamp and mentions keep provider default.
+        assert_eq!(
+            default_child_mode("codex", "default", 1, false, true, false),
+            "auto"
+        );
+        assert_eq!(
+            default_child_mode("antigravity", "default", 1, false, true, false),
+            "default"
+        );
+
+        // Untrusted peers and saved roles with no explicit mode stay on offered_mode.
+        assert_eq!(
+            default_child_mode("claude", "bypassPermissions", 4, false, false, false),
+            "auto"
+        );
+        assert_eq!(
+            default_child_mode("codex", "bypassPermissions", 4, false, true, true),
+            "auto"
+        );
+        assert_eq!(
+            default_child_mode("antigravity", "bypassPermissions", 4, false, true, true),
+            "default"
+        );
     }
 }

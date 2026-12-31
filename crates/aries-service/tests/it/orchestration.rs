@@ -10350,3 +10350,156 @@ async fn turn_subagents_rpc_timeline_pagination_origin_turn_key_and_live_ws_upda
         2
     );
 }
+
+#[tokio::test]
+async fn cross_provider_delegation_inherits_full_access_and_bypass_from_parent() {
+    let svc = Service(tempfile::tempdir().unwrap());
+    let repo = tempfile::tempdir().unwrap();
+    init_git_repo(repo.path());
+    let claude_log = svc.0.path().join("claude.log");
+    let codex_log = svc.0.path().join("codex.log");
+    install_mock_claude(svc.0.path(), &claude_log);
+    install_mock_codex(svc.0.path(), &codex_log);
+    svc.start();
+
+    let mut sock = svc.connect().await;
+
+    // 1. Claude parent in bypassPermissions (rank 4) -> delegated Codex worker inherits full-access.
+    let created_claude = ask(
+        &mut sock,
+        json!({
+            "type": "workspace.create.request",
+            "source": {"kind": "directory", "path": repo.path()},
+            "agent": {
+                "config": {"provider": "claude", "modeId": "bypassPermissions"},
+                "initialPrompt": "Start"
+            }
+        }),
+    )
+    .await;
+    let claude_parent_id = created_claude["payload"]["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_turn_done(&mut sock, &claude_parent_id).await;
+
+    let state_json: Value =
+        serde_json::from_slice(&fs::read(svc.0.path().join("state.json")).unwrap()).unwrap();
+    let claude_token = state_json["agents"][&claude_parent_id]["agentToken"]
+        .as_str()
+        .expect("claude parent agentToken")
+        .to_owned();
+
+    let codex_spawn = ask(
+        &mut sock,
+        json!({
+            "type": "agent.worker.spawn.request",
+            "token": claude_token,
+            "to": "codex",
+            "isolation": "shared",
+            "notifyParent": false,
+            "prompt": "Run task"
+        }),
+    )
+    .await;
+    assert_eq!(
+        codex_spawn["type"], "agent.worker.spawn.response",
+        "{codex_spawn}"
+    );
+    assert_eq!(
+        codex_spawn["payload"]["agent"]["currentModeId"], "full-access",
+        "cross-provider Codex worker from bypassPermissions parent should inherit full-access: {codex_spawn}"
+    );
+    wait_turn_done(
+        &mut sock,
+        codex_spawn["payload"]["workerId"].as_str().unwrap(),
+    )
+    .await;
+
+    let codex_rpc = fs::read_to_string(svc.0.path().join("codex.log.rpc")).unwrap();
+    let started: Value = codex_rpc
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|msg| msg["method"] == "thread/start" && msg["params"]["ephemeral"] != true)
+        .expect("Codex thread/start recorded");
+    assert_eq!(
+        started["params"]["sandbox"], "danger-full-access",
+        "{started}"
+    );
+    assert_eq!(started["params"]["approvalPolicy"], "never", "{started}");
+
+    // Explicit readonly isolation from bypassPermissions parent still clamps to read-only.
+    let readonly_spawn = ask(
+        &mut sock,
+        json!({
+            "type": "agent.worker.spawn.request",
+            "token": claude_token,
+            "to": "codex",
+            "isolation": "readonly",
+            "notifyParent": false,
+            "prompt": "Read only check"
+        }),
+    )
+    .await;
+    assert_eq!(
+        readonly_spawn["payload"]["agent"]["currentModeId"], "read-only",
+        "{readonly_spawn}"
+    );
+    wait_turn_done(
+        &mut sock,
+        readonly_spawn["payload"]["workerId"].as_str().unwrap(),
+    )
+    .await;
+
+    // 2. Codex parent in full-access (rank 4) -> delegated Claude worker inherits bypassPermissions.
+    let created_codex = ask(
+        &mut sock,
+        json!({
+            "type": "workspace.create.request",
+            "source": {"kind": "directory", "path": repo.path()},
+            "agent": {
+                "config": {"provider": "codex", "modeId": "full-access"},
+                "initialPrompt": "Start"
+            }
+        }),
+    )
+    .await;
+    let codex_parent_id = created_codex["payload"]["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_turn_done(&mut sock, &codex_parent_id).await;
+
+    let state_json: Value =
+        serde_json::from_slice(&fs::read(svc.0.path().join("state.json")).unwrap()).unwrap();
+    let codex_token = state_json["agents"][&codex_parent_id]["agentToken"]
+        .as_str()
+        .expect("codex parent agentToken")
+        .to_owned();
+
+    let claude_spawn = ask(
+        &mut sock,
+        json!({
+            "type": "agent.worker.spawn.request",
+            "token": codex_token,
+            "to": "claude",
+            "isolation": "shared",
+            "notifyParent": false,
+            "prompt": "Run task"
+        }),
+    )
+    .await;
+    assert_eq!(
+        claude_spawn["type"], "agent.worker.spawn.response",
+        "{claude_spawn}"
+    );
+    assert_eq!(
+        claude_spawn["payload"]["agent"]["currentModeId"], "bypassPermissions",
+        "cross-provider Claude worker from full-access parent should inherit bypassPermissions: {claude_spawn}"
+    );
+    wait_turn_done(
+        &mut sock,
+        claude_spawn["payload"]["workerId"].as_str().unwrap(),
+    )
+    .await;
+}
