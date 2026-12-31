@@ -231,7 +231,7 @@ pub(super) async fn settle(
     })
 }
 
-async fn stop(link: &mut Link, agent_id: &str) -> Result<(), Failed> {
+pub(super) async fn stop(link: &mut Link, agent_id: &str) -> Result<bool, Failed> {
     link.request(json!({"type": "cancel_agent_request", "agentId": agent_id}))
         .await?;
     let until = tokio::time::Instant::now() + STOPPING;
@@ -240,11 +240,11 @@ async fn stop(link: &mut Link, agent_id: &str) -> Result<(), Failed> {
             .request(json!({"type": "fetch_agent_request", "agentId": agent_id}))
             .await?;
         if said["agent"]["status"] != "running" {
-            break;
+            return Ok(true);
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn follow(link: &mut Link, want: &Want, agent: &Value) -> Result<(), Failed> {

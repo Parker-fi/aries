@@ -1,6 +1,7 @@
 use super::{
     Peer, desk,
     link::{DIAL, Failed, Link},
+    settle::stop,
 };
 use crate::host::Shared;
 use serde_json::{Value, json};
@@ -173,15 +174,19 @@ async fn clear(shared: &Shared, peer: &Peer, mut chores: Vec<Chore>) -> Vec<Chor
 }
 
 async fn end(link: &mut Link, peer: &Peer, chore: &Chore) -> Result<(), String> {
-    let asks = [
-        (chore.host["busy"] == true)
-            .then(|| json!({"type": "cancel_agent_request", "agentId": chore.host["agentId"]})),
-        (chore.over && chore.host["workspaceId"].is_string()).then(
-            || json!({"type": "archive_workspace_request", "workspaceId": chore.host["workspaceId"]}),
-        ),
-    ];
-    for ask in asks.into_iter().flatten() {
-        if let Err(Failed::Lost(why)) = link.request(ask).await {
+    if chore.host["busy"] == true
+        && let Some(agent_id) = chore.host["agentId"].as_str()
+    {
+        match stop(link, agent_id).await {
+            Ok(true) | Err(Failed::Refused(_)) => {}
+            Ok(false) => return Err("It is still running there".into()),
+            Err(Failed::Lost(why)) => return Err(why),
+        }
+    }
+    if chore.over && chore.host["workspaceId"].is_string() {
+        let archive =
+            json!({"type": "archive_workspace_request", "workspaceId": chore.host["workspaceId"]});
+        if let Err(Failed::Lost(why)) = link.request(archive).await {
             return Err(why);
         }
     }

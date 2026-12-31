@@ -11,7 +11,7 @@ use std::{
 use tokio::{net::TcpListener, sync::broadcast, task::JoinHandle};
 use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
 
-const CLAUDE: &str = r#"#!/bin/sh
+const CLAUDE: &str = r#"#!/bin/bash
 case " $* " in *" --input-format "*) ;; *) exit 2 ;; esac
 here=$(dirname "$0")
 say() { printf '%s\n' "$1"; }
