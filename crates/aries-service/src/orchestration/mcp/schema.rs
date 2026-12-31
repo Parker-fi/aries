@@ -35,7 +35,7 @@ pub(crate) fn tool_schema(tool: OrchMcpTool) -> Value {
     match tool {
         OrchMcpTool::Targets => json!({
             "name": tool.tool_name(),
-            "description": "List ready providers, models, efforts, quota, and allowAutoRoute flags.",
+            "description": "List ready providers, saved @roles, models, efforts, quota, and allowAutoRoute flags.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -56,16 +56,16 @@ pub(crate) fn tool_schema(tool: OrchMcpTool) -> Value {
         }),
         OrchMcpTool::Delegate => json!({
             "name": tool.tool_name(),
-            "description": "Spawn an async cross-provider worker or read-only reviewer. Use native tools for same-provider work.",
+            "description": "Delegate to a provider or saved @role. Use readonly isolation for read-only tasks. Use native tools for same-provider work.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string"},
                     "to": {"type": "string"},
                     "route": {"type": "object"},
-                    "role": {"type": "string", "enum": ["worker", "reviewer"]},
+                    "role": {"type": "string", "description": "Execution defaults only. Use to=@name for a saved role."},
                     "isolation": {"type": "string", "enum": ["readonly", "isolated", "worktree", "shared"]},
-                    "context": {"type": "string", "enum": ["clean", "brief", "diff", "attach"]},
+                    "context": {"type": "string", "enum": ["clean", "brief", "diff", "attach", "fork"]},
                     "path": {"type": "string"},
                     "notifyParent": {"type": "boolean"},
                     "group": {"type": "string"},

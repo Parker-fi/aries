@@ -27,6 +27,7 @@ pub(super) struct SpawnPlan {
     pub(super) agent_initiated: bool,
     pub(super) prompt: String,
     pub(super) role: String,
+    pub(super) isolation: String,
     pub(super) wake_group: Option<String>,
     pub(super) label: Option<String>,
     pub(super) context_spec: Option<SpawnContextSpec>,
@@ -51,8 +52,9 @@ pub(super) struct SpawnPlan {
     pub(super) target_model: Option<String>,
     pub(super) route_reason: Option<String>,
     pub(super) used_fallback: bool,
-    pub(super) requested_thinking: Option<String>,
-    pub(super) requested_mode: Option<String>,
+    pub(super) target_thinking: Option<String>,
+    pub(super) child_mode: String,
+    pub(super) agent_role: Option<crate::roles::AgentRole>,
     pub(super) resolved_attachments: Vec<String>,
 }
 
@@ -97,11 +99,10 @@ pub(super) fn resolve_context_attachments(
 
 pub(super) async fn prepare_workspace(
     plan: &SpawnPlan,
-    raw_isolation: Option<&str>,
     from_dirty: bool,
 ) -> Result<PreparedWorkspace, String> {
     let has_git_head = git::head_sha(&plan.parent_cwd).await.is_some();
-    let isolation = normalize_isolation(raw_isolation, &plan.role, has_git_head);
+    let isolation = normalize_isolation(Some(&plan.isolation), has_git_head);
     let worktree = if isolation == "worktree" {
         let wt_label = plan.label.as_deref().unwrap_or(&plan.role);
         Some(
@@ -111,7 +112,7 @@ pub(super) async fn prepare_workspace(
     } else {
         None
     };
-    let side_git_snapshot = if plan.context_spec.is_none() && plan.role == "side" {
+    let side_git_snapshot = if plan.context_spec.as_ref().is_some_and(|c| c.mode == "fork") {
         git::workspace_snapshot(&plan.parent_cwd, 3_000).await
     } else {
         None
@@ -119,9 +120,7 @@ pub(super) async fn prepare_workspace(
     let wants_review_diff = plan
         .context_spec
         .as_ref()
-        .map_or(plan.role == "reviewer", |c| {
-            c.mode == "diff" || c.include_diff
-        });
+        .is_some_and(|c| c.mode == "diff" || c.include_diff);
     let review_diff = if wants_review_diff {
         git::review_diff_context(&plan.parent_cwd, 24_000).await
     } else {
@@ -204,35 +203,6 @@ fn prepare_child_dirs(
     Ok((board_shared, isolated_run_dir, child_cwd))
 }
 
-fn resolve_child_mode(isolation: &str, plan: &SpawnPlan) -> String {
-    let (fam, rank, wanted) = (
-        plan.target_family,
-        plan.parent_rank,
-        plan.requested_mode.as_deref(),
-    );
-    if isolation == "shared-readonly" {
-        provider::read_only_mode(fam).to_owned()
-    } else if plan.mention {
-        provider::mode_for_rank(fam, rank)
-    } else if !plan.agent_initiated {
-        wanted.map_or_else(
-            || provider::worktree_mode_for_parent(fam, rank, true),
-            |w| provider::mode(fam, Some(w)),
-        )
-    } else if matches!(isolation, "worktree" | "isolated-dir") {
-        let ceiling = if rank >= 1 { rank.max(2) } else { 0 };
-        wanted.map_or_else(
-            || provider::worktree_mode_for_parent(fam, rank, false),
-            |w| provider::cap_mode(fam, Some(w), ceiling),
-        )
-    } else {
-        wanted.map_or_else(
-            || provider::mode_for_rank(fam, rank),
-            |w| provider::cap_mode(fam, Some(w), rank),
-        )
-    }
-}
-
 fn build_lineage(
     plan: &SpawnPlan,
     prepared: &PreparedWorkspace,
@@ -303,6 +273,18 @@ fn build_fallback_context(
     let mut review_diff_dir: Option<String> = None;
     let fallback = if let Some(ref ctx) = plan.context_spec {
         let mut sections: Vec<String> = Vec::new();
+        if ctx.mode == "fork"
+            && let Some(brief) = build_side_context_brief(
+                host,
+                &plan.parent_id,
+                prepared.side_git_snapshot.as_deref(),
+                8_000,
+            )
+        {
+            sections.push(format!(
+                "[Aries Side Chat · Parent Conversation Context]\n{brief}\n[End parent context]"
+            ));
+        }
         if ctx.mode == "brief"
             && let Ok(brief_val) = build_handoff_brief(host, &plan.parent_id, None, 8_000)
             && let Some(brief) = trimmed_field(&brief_val, "brief")
@@ -330,22 +312,6 @@ fn build_fallback_context(
         }
         (!sections.is_empty())
             .then(|| truncate_chars(&sections.join("\n\n"), MAX_CONTEXT_TOTAL_CHARS))
-    } else if plan.role == "side" {
-        build_side_context_brief(
-            host,
-            &plan.parent_id,
-            prepared.side_git_snapshot.as_deref(),
-            8_000,
-        )
-        .map(|brief| {
-            format!(
-                "[Aries Side Chat · Parent Conversation Context]\n{brief}\n[End parent context]"
-            )
-        })
-    } else if plan.role == "reviewer" {
-        prepared.review_diff.as_ref().map(|diff| {
-            format_review_diff_context(&host.home, worker_id, child_cwd, diff, &mut review_diff_dir)
-        })
     } else {
         None
     };
@@ -359,21 +325,17 @@ fn build_worker_instructions(
     isolated_run_dir: Option<&str>,
     board_shared: Option<&str>,
 ) -> Option<String> {
-    if plan.role == "side" {
+    if isolation == "shared-readonly" {
         Some(format!(
-            "You are in a READ-ONLY side chat in `{child_cwd}`. Answer directly and concisely from the parent conversation context and workspace snapshot first. If you need to inspect workspace files, prefer file read/search tools rather than running shell commands. Do NOT modify files, enter plan mode, or call ExitPlanMode."
-        ))
-    } else if plan.role == "reviewer" {
-        Some(format!(
-            "You are running a READ-ONLY review in `{child_cwd}`. Inspect the provided context and use file read/search tools as needed without modifying files. Do NOT enter plan mode or call ExitPlanMode; reply directly with concrete findings."
+            "You are in a READ-ONLY workspace at `{child_cwd}`. Inspect files with read and search tools. Do not modify files or exit plan mode. Reply directly with your findings."
         ))
     } else if let Some(run_dir) = isolated_run_dir {
         let board_note = board_shared
-            .map(|s| format!(" Shared collaboration board artifacts are readable at `{s}`, and you can publish durable notes/files via `orch_board` (`op: \"publish\"`) or `aries board publish`."))
+            .map(|s| format!(" Use `aries board read` to read shared board items. The shared directory `{s}` may require approval. Publish notes and files via `orch_board` (`op: \"publish\"`) or `aries board publish`."))
             .unwrap_or_default();
         Some(format!(
-            "You are running in an ISOLATED output directory (`{run_dir}`, your current working directory). Write all new or modified files, reports, notes, scripts, or data inside `{run_dir}`. The main workspace is readable (READ-ONLY) at `{}` — inspect files there freely, but do NOT modify files inside `{}`.{board_note}",
-            plan.parent_cwd, plan.parent_cwd
+            "You are running in an ISOLATED output directory (`{run_dir}`, your current working directory). Write all new or modified files, reports, notes, scripts, or data inside `{run_dir}`. Treat the main workspace at `{}` as READ-ONLY. Your provider may require approval to read files outside the output directory.{board_note}",
+            plan.parent_cwd
         ))
     } else if isolation == "shared-rw" {
         Some(format!(
@@ -390,13 +352,21 @@ fn build_provider_prompt(
     isolated_run_dir: Option<&str>,
     has_fork: bool,
 ) -> String {
+    let prompt = if has_fork
+        && plan.target_family == "claude"
+        && let Some(role) = &plan.agent_role
+    {
+        role.prompt(&plan.prompt)
+    } else {
+        plan.prompt.clone()
+    };
     if plan.agent_initiated {
         let iso_note = if isolation == "shared-readonly" {
             " You are running in READ-ONLY mode in the shared workspace: inspect files/diffs only and DO NOT modify files."
                 .to_owned()
         } else if let Some(run_dir) = isolated_run_dir {
             format!(
-                " You are running in an isolated output directory (`{run_dir}`); read workspace files from `{}` (read-only) and write your outputs inside `{run_dir}`.",
+                " You are running in an isolated output directory (`{run_dir}`); keep `{}` read-only and request access if needed. Write your outputs inside `{run_dir}`.",
                 plan.parent_cwd
             )
         } else {
@@ -406,29 +376,20 @@ fn build_provider_prompt(
             "[Aries Delegated Task · from parent `{}` · role `{}` · isolation `{}`]{iso_note}\n\
              When finished, summarize your concrete findings/changes clearly in your final reply. \
              Do NOT call `orch_send` or `aries worker send` back to your parent.\n\n{}",
-            plan.parent_id, plan.role, isolation, plan.prompt
+            plan.parent_id,
+            plan.agent_role.as_ref().map_or(&plan.role, |r| &r.name),
+            isolation,
+            prompt
         )
-    } else if plan.role == "side" && has_fork {
+    } else if has_fork && plan.agent_role.is_none() && isolation == "shared-readonly" {
         format!(
             "[Aries Side Question · READ-ONLY]\n\
              Answer concisely from this conversation's context without modifying files or calling ExitPlanMode.\n\n{}",
-            plan.prompt
+            prompt
         )
     } else {
-        plan.prompt.clone()
+        prompt
     }
-}
-
-fn resolve_effective_thinking(host: &Host, plan: &SpawnPlan) -> Option<String> {
-    plan.requested_thinking.clone().or_else(|| {
-        let cfg = crate::config::read(&host.home).ok()?;
-        let pcfg = &cfg["providers"][&plan.target_provider];
-        let configured = trimmed_field(pcfg, "defaultModel");
-        if configured.is_some() && configured != plan.target_model.as_deref() {
-            return None;
-        }
-        trimmed_field(pcfg, "defaultThinking").map(str::to_owned)
-    })
 }
 
 pub(super) fn prepare_child_agent(
@@ -457,9 +418,12 @@ pub(super) fn prepare_child_agent(
         Some(&child_cwd),
         &inherited_feature_values,
     );
-    let fork_from = (plan.context_spec.is_none()
-        && plan.role == "side"
-        && plan.target_provider == plan.parent_provider)
+    let fork_from = (plan
+        .context_spec
+        .as_ref()
+        .is_some_and(|c| c.mode == "fork" && !c.include_diff && c.attachments.is_empty())
+        && plan.target_provider == plan.parent_provider
+        && child_cwd == plan.parent_cwd)
         .then(|| plan.parent_session_id.clone())
         .flatten();
     let (fork_fallback_context, review_diff_dir) =
@@ -503,9 +467,9 @@ pub(super) fn prepare_child_agent(
         "parentAgentId": plan.parent_id,
         "status": "idle",
         "model": plan.target_model,
-        "thinkingOptionId": resolve_effective_thinking(host, plan),
+        "thinkingOptionId": plan.target_thinking,
         "labels": {},
-        "currentModeId": resolve_child_mode(prepared.isolation, plan),
+        "currentModeId": plan.child_mode,
         "availableModes": provider::modes(plan.target_family),
         "pendingPermissions": [],
         "title": plan.label.clone().unwrap_or_else(|| truncate_chars(&plan.prompt, 64)),
@@ -541,7 +505,10 @@ pub(super) fn prepare_child_agent(
             child[k] = json!(val);
         }
     }
-    if plan.role == "reviewer" && prepared.wants_review_diff {
+    if let Some(role) = &plan.agent_role {
+        role.attach(&mut child);
+    }
+    if prepared.isolation == "shared-readonly" && prepared.wants_review_diff {
         child["reviewScope"] = json!(
             prepared
                 .review_diff

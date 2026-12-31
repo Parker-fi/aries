@@ -57,6 +57,30 @@ fn every_dedicated_tool_schema_is_compact_typed_and_plugin_name_safe() {
 }
 
 #[test]
+fn delegate_schema_and_dispatch_allow_saved_roles_and_forked_context() {
+    let delegate = super::schema::tool_schema(OrchMcpTool::Delegate);
+    let props = &delegate["inputSchema"]["properties"];
+    assert!(props["role"].get("enum").is_none());
+    assert!(
+        props["context"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mode| mode == "fork")
+    );
+    let (_, req) = mcp_tool_request(
+        "orch_delegate",
+        "tok",
+        &json!({"to":"@auditor","prompt":"Check this","context":"fork"}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(req["to"], "@auditor");
+    assert_eq!(req["context"]["mode"], "fork");
+    assert!(req["role"].is_null() && req["route"].is_null());
+}
+
+#[test]
 fn messages_only_exposes_only_orch_send_and_rejects_other_tools() {
     let tools = mcp_tools(true);
     assert_eq!(tools.len(), 1);

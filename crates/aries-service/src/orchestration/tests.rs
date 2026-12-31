@@ -49,42 +49,25 @@ fn mcp_tool_schemas_stay_well_under_1kb_antigravity_limit() {
 }
 
 #[test]
-fn isolation_defaults_protect_readonly_reviews_and_isolate_writes() {
+fn isolation_depends_on_workspace_and_git_availability() {
     assert_eq!(
-        normalize_isolation(None, "reviewer", true),
+        normalize_isolation(Some("shared-readonly"), true),
         "shared-readonly"
     );
+    assert_eq!(normalize_isolation(None, true), "worktree");
+    assert_eq!(normalize_isolation(None, false), "isolated-dir");
+    assert_eq!(normalize_isolation(Some("isolated"), true), "worktree");
+    assert_eq!(normalize_isolation(Some("isolated"), false), "isolated-dir");
     assert_eq!(
-        normalize_isolation(Some("worktree"), "reviewer", true),
-        "shared-readonly"
-    );
-    assert_eq!(normalize_isolation(None, "side", true), "shared-readonly");
-    assert_eq!(normalize_isolation(None, "worker", true), "worktree");
-    assert_eq!(normalize_isolation(None, "worker", false), "isolated-dir");
-    assert_eq!(
-        normalize_isolation(Some("isolated"), "worker", true),
-        "worktree"
-    );
-    assert_eq!(
-        normalize_isolation(Some("isolated"), "worker", false),
+        normalize_isolation(Some("isolated-dir"), true),
         "isolated-dir"
     );
     assert_eq!(
-        normalize_isolation(Some("isolated-dir"), "worker", true),
-        "isolated-dir"
-    );
-    assert_eq!(
-        normalize_isolation(Some("readonly"), "worker", true),
+        normalize_isolation(Some("readonly"), true),
         "shared-readonly"
     );
-    assert_eq!(
-        normalize_isolation(Some("shared"), "worker", true),
-        "shared-rw"
-    );
-    assert_eq!(
-        normalize_isolation(Some("shared"), "worker", false),
-        "shared-rw"
-    );
+    assert_eq!(normalize_isolation(Some("shared"), true), "shared-rw");
+    assert_eq!(normalize_isolation(Some("shared"), false), "shared-rw");
 }
 
 #[test]
@@ -222,7 +205,7 @@ fn orchestration_skill_discovery_guards_readonly_and_generates_claude_plugin() {
     );
     state.agents.insert(
         "deep".into(),
-        json!({"id":"deep","lineage":{"role":"worker","isolation":"worktree","depth":MAX_DEPTH}}),
+        json!({"id":"deep","lineage":{"role":"worker","isolation":"worktree","depth":DEFAULT_MAX_DEPTH}}),
     );
     assert!(can_orchestrate(&state, "root"));
     assert!(!can_orchestrate(&state, "side"));
@@ -324,34 +307,6 @@ fn mode_for_rank_inherits_parent_permission_tier_across_providers() {
     assert_eq!(provider::mode_for_rank("codex", 0), "read-only");
     assert_eq!(provider::mode_for_rank("claude", 0), "plan");
 
-    // Worktree delegation from Antigravity/Gemini `default` (rank 1) must NOT collapse
-    // Codex to `read-only` or leave Claude/ACP at rank 1 without worktree edit autonomy.
-    assert_eq!(
-        provider::worktree_mode_for_parent("codex", 1, false),
-        "auto"
-    );
-    assert_eq!(
-        provider::worktree_mode_for_parent("claude", 1, false),
-        "acceptEdits"
-    );
-    assert_eq!(
-        provider::worktree_mode_for_parent("antigravity", 1, false),
-        "acceptEdits"
-    );
-    assert_eq!(
-        provider::worktree_mode_for_parent("grok", 1, false),
-        "acceptEdits"
-    );
-    assert_eq!(
-        provider::worktree_mode_for_parent("gemini", 1, false),
-        "autoEdit"
-    );
-    assert_eq!(
-        provider::worktree_mode_for_parent("codex", 0, false),
-        "read-only"
-    );
-    assert_eq!(provider::worktree_mode_for_parent("codex", 0, true), "auto");
-
     // Handoff preserves permission tier >= 2 across providers instead of dropping to default.
     assert_eq!(
         provider::inherit_handoff_mode("antigravity", 3, false),
@@ -374,7 +329,7 @@ fn mode_for_rank_inherits_parent_permission_tier_across_providers() {
 }
 
 #[test]
-fn auto_answer_permission_enforces_deterministic_readonly_and_worktree_guards() {
+fn read_only_reviews_remain_restricted_and_worktrees_keep_provider_approvals() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = State::default();
     state.agents.insert(
@@ -480,44 +435,14 @@ fn auto_answer_permission_enforces_deterministic_readonly_and_worktree_guards() 
         .is_none()
     );
 
-    // Worktree worker: edits & safe dev/test commands inside worktreeDir auto-allow;
-    // edits outside worktreeDir or risky commands (`git push`) still ask.
-    assert_eq!(
-        auto_answer_permission_in(
-            dir.path(),
-            &state,
-            "wt",
-            &json!({"kind":"tool","name":"Edit","detail":{"type":"edit","filePath":"/wt/1/src/a.ts"}})
-        )
-        .unwrap()["behavior"],
-        "allow"
-    );
-    assert_eq!(
-        auto_answer_permission_in(
-            dir.path(),
-            &state,
-            "wt",
-            &json!({"kind":"tool","name":"Bash","detail":{"type":"shell","command":"cargo test --workspace","cwd":"/wt/1"}})
-        )
-        .unwrap()["behavior"],
-        "allow"
-    );
-    assert!(auto_answer_permission_in(
-        dir.path(),
-        &state,
-        "wt",
-        &json!({"kind":"tool","name":"Edit","detail":{"type":"edit","filePath":"/repo/outside.ts"}})
-    )
-    .is_none());
-    assert!(
-        auto_answer_permission_in(
-            dir.path(),
-            &state,
-            "wt",
-            &json!({"kind":"tool","name":"Bash","detail":{"type":"shell","command":"git push origin main","cwd":"/wt/1"}})
-        )
-        .is_none()
-    );
+    for request in [
+        json!({"kind":"tool","name":"Edit","detail":{"type":"edit","filePath":"/wt/1/src/a.ts"}}),
+        json!({"kind":"tool","name":"Bash","detail":{"type":"shell","command":"cargo test --workspace","cwd":"/wt/1"}}),
+        json!({"kind":"tool","name":"Edit","detail":{"type":"edit","filePath":"/repo/outside.ts"}}),
+        json!({"kind":"tool","name":"Bash","detail":{"type":"shell","command":"git push origin main","cwd":"/wt/1"}}),
+    ] {
+        assert!(auto_answer_permission_in(dir.path(), &state, "wt", &request).is_none());
+    }
 }
 
 #[test]
@@ -1552,6 +1477,10 @@ async fn worktree_changes_already_in_target_protects_uncommitted_edits_and_subdi
 #[test]
 fn provider_default_model_auto_route_note_and_global_orchestration_toggle() {
     let cfg = json!({
+        "orchestration":{"roles":[
+            {"id":"r1","name":"reviewer","provider":"codex","instructions":"do not include in hints"},
+            {"id":"r2","name":"offline","provider":"backup-codex"}
+        ]},
         "providers": {
             "claude": {
                 "enabled": true,
@@ -1673,7 +1602,14 @@ fn provider_default_model_auto_route_note_and_global_orchestration_toggle() {
         .agents
         .insert("root".into(), json!({"id": "root", "provider": "claude"}));
     let hint = system_prompt_hint(dir.path(), &cfg, &state, "root").expect("hint when enabled");
-    assert!(hint.contains("codex (Strict code reviewer)"), "{hint}");
+    assert!(
+        hint.contains("codex (Strict code reviewer) @reviewer"),
+        "{hint}"
+    );
+    assert!(
+        !hint.contains("@offline") && !hint.contains("do not include in hints"),
+        "{hint}"
+    );
     assert!(!hint.contains("backup-codex"), "{hint}");
 
     let mut off_cfg = cfg.clone();

@@ -22,19 +22,22 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { t, tf, useZh } from '@/i18n'
-import { providerAvailable, providerDefaultModel, providerFamily } from '@aries/core/model'
+import { providerAvailable, providerDefaultModel } from '@aries/core/model'
 import { cn } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { Mark } from '../composer/marks'
+import { fullAccess, resolveDefaultMode } from '../composer/controls'
+import { roleSummaryParts } from '../pages/rolesLib'
+import { useSettings } from '@/store/settings'
 import { refreshGit, useReview } from '../review/store'
 import {
   closeDelegateDialog,
+  type ConfiguredAgentRole,
   type ContextMode,
   type DelegateDialogState,
   defaultOtherProvider,
-  defaultWorktreeMode,
-  modeRank,
   previewRoute,
+  resolveDelegateRoleState,
   type RoutePreview,
   spawnDelegatedWorkers,
   useOrchestration,
@@ -73,15 +76,7 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
     [providers, state.agent.provider],
   )
 
-  const initialTargets = useMemo(() => {
-    const raw = state.defaultTargets?.filter((x) => ordered.some((p) => p.id === x.provider)) ?? []
-    return raw
-  }, [ordered, state.defaultTargets])
-
   const initialSelected = useMemo(() => {
-    if (initialTargets.length > 0) {
-      return Array.from(new Set(initialTargets.map((x) => x.provider)))
-    }
     if (state.defaultProviders && state.defaultProviders.length > 0) {
       const valid = Array.from(new Set(state.defaultProviders.filter((id) => ordered.some((p) => p.id === id))))
       if (valid.length > 0) return valid
@@ -89,7 +84,7 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
     const fallback = defaultOtherProvider(state.agent.provider)
     const first = ordered.find((p) => p.id === (fallback?.provider ?? state.agent.provider)) ?? ordered[0]
     return first ? [first.id] : []
-  }, [initialTargets, ordered, state.agent.provider, state.defaultProviders])
+  }, [ordered, state.agent.provider, state.defaultProviders])
 
   const [autoRoute, setAutoRoute] = useState(state.autoRoute === true)
   const [routeStrategy, setRouteStrategy] = useState<'different_provider' | 'different_family'>(
@@ -102,27 +97,19 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
   const routeSeq = useRef(0)
 
   const [selectedProviders, setSelectedProviders] = useState<string[]>(initialSelected)
-  const [pinnedTargets, setPinnedTargets] = useState(() =>
-    initialTargets.length > initialSelected.length ? initialTargets : null,
-  )
   const [modelsByProvider, setModelsByProvider] = useState<Record<string, string | undefined>>(() => {
     const init: Record<string, string | undefined> = {}
     for (const p of ordered) {
       const def = providerDefaultModel(p)
       init[p.id] = def?.id
     }
-    for (const t of initialTargets) {
-      if (t.model) init[t.provider] = t.model
-    }
     return init
   })
-  const [modesByProvider, setModesByProvider] = useState<Record<string, string | undefined>>(() => {
-    const init: Record<string, string | undefined> = {}
-    for (const p of ordered) {
-      init[p.id] = defaultWorktreeMode(state.agent, p, providers)
-    }
-    return init
-  })
+  const roles = useMemo(() => ordered.flatMap((p) => (p.roles ?? []) as ConfiguredAgentRole[]), [ordered])
+  const [roleId, setRoleId] = useState('')
+  const activeRole = roles.find((role) => role.id === roleId)
+  const activeRoleProvider = activeRole ? ordered.find((p) => p.id === activeRole.provider) : undefined
+  const roleSummary = activeRole ? roleSummaryParts(activeRole, ordered, t, tf) : null
 
   const attachments = state.attachments ?? []
   const hasAttachments = attachments.length > 0
@@ -165,11 +152,22 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
       })
   }, [autoRoute, preferQuota, routeStrategy, state.agent])
 
-  const effectiveContextMode: ContextMode = contextMode === 'diff' && !hasGitChanges ? 'clean' : contextMode
+  const roleState = resolveDelegateRoleState({
+    role: activeRole,
+    provider: activeRoleProvider,
+    userIsolation: isolation,
+    userContextMode: contextMode,
+    userNotifyParent: notifyParent,
+    hasGitChanges,
+  })
+  const effectiveContextMode = roleState.contextMode
+  const effectiveIsolation = roleState.isolation
+  const effectiveNotifyParent = roleState.notifyParent
+  const includeAttachments = attachments.length > 0 && (effectiveContextMode === 'attach' || contextMode === 'attach')
 
   const toggleProvider = (id: string) => {
+    setRoleId('')
     setAutoRoute(false)
-    setPinnedTargets(null)
     setSelectedProviders((prev) => {
       if (prev.includes(id)) {
         if (prev.length <= 1) return prev
@@ -182,15 +180,12 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
   const primaryProvider = ordered.find((p) => p.id === selectedProviders[0]) ?? ordered[0]
   const singleMode = !autoRoute && selectedProviders.length === 1 && !!primaryProvider
   const singleModels = singleMode ? primaryProvider.models : []
-  const singleFam = primaryProvider ? providerFamily(primaryProvider.id, providers) : ''
-  const singleWorktreeModes = singleMode
-    ? primaryProvider.modes.filter((m) => modeRank(singleFam, m.id, primaryProvider) >= 1)
-    : []
   const rootBoardId = state.agent.lineage?.rootAgentId || state.agent.id
   const board = boards[rootBoardId]
 
   const canSubmit =
     !!prompt.trim() &&
+    (!roleId || !!activeRole) &&
     !submitting &&
     (autoRoute ? !routeLoading && !!routePreview && !routeError : selectedProviders.length > 0)
 
@@ -200,24 +195,31 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
     setSubmitting(true)
     const context = {
       mode: effectiveContextMode,
-      ...(effectiveContextMode === 'attach' && attachments.length > 0 ? { attachments } : {}),
-      ...(effectiveContextMode === 'diff' ? { includeDiff: true } : {}),
+      ...(includeAttachments ? { attachments } : {}),
+      ...(effectiveContextMode === 'diff' && !activeRole?.context ? { includeDiff: true } : {}),
     }
     const created = await spawnDelegatedWorkers(state.agent, {
       prompt: q,
-      label: label.trim() || undefined,
-      isolation,
-      notifyParent,
+      label: label.trim() || (activeRole ? activeRole.name + ' · ' + q.slice(0, 42) : undefined),
+      isolation: effectiveIsolation,
+      notifyParent: effectiveNotifyParent,
       context,
       ...(autoRoute
         ? { route: { strategy: routeStrategy, preferQuota } }
         : {
-            targets: (
-              pinnedTargets ?? selectedProviders.map((pid) => ({ provider: pid, model: modelsByProvider[pid] }))
-            ).map((target) => ({
-              provider: target.provider,
-              model: target.model ?? modelsByProvider[target.provider],
-              modeId: isolation === 'isolated' ? modesByProvider[target.provider] : undefined,
+            targets: selectedProviders.map((pid) => ({
+              provider: pid,
+              model: modelsByProvider[pid],
+              agentRoleId: activeRole?.id,
+              role: activeRole,
+              modeId: activeRole
+                ? undefined
+                : pid === state.agent.provider
+                  ? state.agent.modeId
+                  : resolveDefaultMode(
+                      providers.find((p) => p.id === pid),
+                      useSettings.getState().defaultPermission,
+                    ),
             })),
           }),
     })
@@ -225,23 +227,35 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
     if (created.length > 0) closeDelegateDialog()
   }
 
+  const activeRoleDisplay = activeRole ? [activeRole.icon, `@${activeRole.name}`].filter(Boolean).join(' ') : ''
   const submitLabel = autoRoute
     ? routePreview
       ? tf('Auto-route to {}', routePreview.label)
       : t('Auto-route')
-    : selectedProviders.length > 1
-      ? tf('Run in {} models', selectedProviders.length)
-      : tf('Delegate to {}', primaryProvider?.label ?? selectedProviders[0] ?? '')
+    : activeRole
+      ? tf('Delegate to {}', activeRoleDisplay)
+      : selectedProviders.length > 1
+        ? tf('Run in {} models', selectedProviders.length)
+        : tf('Delegate to {}', primaryProvider?.label ?? selectedProviders[0] ?? '')
 
   const contextOptions: { id: ContextMode; label: string }[] = [
     { id: 'clean', label: t('Clean') },
     { id: 'brief', label: t('Brief') },
     ...(hasAttachments ? [{ id: 'attach' as const, label: t('Attached') }] : []),
-    ...(hasGitChanges ? [{ id: 'diff' as const, label: t('Changes diff') }] : []),
+    ...(hasGitChanges || effectiveContextMode === 'diff' ? [{ id: 'diff' as const, label: t('Changes diff') }] : []),
+    ...(effectiveContextMode === 'fork' ? [{ id: 'fork' as const, label: t('Fork') }] : []),
   ]
 
+  const roleModeText = roleState.rolePerm ? t(roleState.rolePerm.modeLabel) : ''
+  const roleSharedWritable = activeRole?.workspace === 'shared' && !roleState.roleForcesReadonly
   const isolationSummary =
-    isolation === 'readonly' ? t('Read-only') : isGit ? t('Isolated worktree') : t('Isolated folder')
+    roleState.workspaceKind === 'readonly'
+      ? t('Read-only')
+      : roleState.workspaceKind === 'shared-writable'
+        ? tf('Shared workspace ({})', roleModeText)
+        : isGit
+          ? t('Isolated worktree')
+          : t('Isolated folder')
   const contextSummary =
     effectiveContextMode === 'attach'
       ? t('Attached')
@@ -249,8 +263,10 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
         ? t('Brief')
         : effectiveContextMode === 'diff'
           ? t('Changes diff')
-          : t('Clean')
-  const deliverySummary = notifyParent ? t('Return result to main') : t('Pause for my review')
+          : effectiveContextMode === 'fork'
+            ? t('Fork')
+            : t('Clean')
+  const deliverySummary = effectiveNotifyParent ? t('Return result to main') : t('Pause for my review')
   const optionsSummary = `${isolationSummary} · ${contextSummary} · ${deliverySummary}`
 
   return (
@@ -275,10 +291,130 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
 
         <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-1">
           <div className="flex flex-col gap-2">
+            {roles.length > 0 && (
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center gap-2">
+                  <label className="shrink-0 text-sm text-muted-foreground" htmlFor="delegate-role">
+                    {t('Role')}
+                  </label>
+                  <div className="relative flex min-w-0 flex-1 items-center">
+                    <select
+                      id="delegate-role"
+                      className="h-8 w-full min-w-0 appearance-none rounded-lg border border-input bg-background pr-8 pl-2.5 text-sm text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
+                      value={roleId}
+                      onChange={(event) => {
+                        const id = event.currentTarget.value
+                        const role = roles.find((r) => r.id === id)
+                        setRoleId(id)
+                        if (role) {
+                          setAutoRoute(false)
+                          setSelectedProviders([role.provider])
+                        }
+                      }}
+                    >
+                      <option value="">{t('No role')}</option>
+                      {roles.map((r) => {
+                        const handle = [r.icon, `@${r.name}`].filter(Boolean).join(' ')
+                        const providerName = ordered.find((p) => p.id === r.provider)?.label
+                        return (
+                          <option key={r.id} value={r.id}>
+                            {providerName ? `${handle} · ${providerName}` : handle}
+                          </option>
+                        )
+                      })}
+                    </select>
+                    <ChevronDown className="pointer-events-none absolute right-2.5 size-(--icon-sm) text-muted-foreground" />
+                  </div>
+                </div>
+
+                {activeRole && roleSummary && (
+                  <div
+                    className="flex flex-col gap-1.5 rounded-xl border border-primary/20 bg-primary/5 px-3 py-2.5 text-xs"
+                    data-testid="delegate-role-summary"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Mark provider={activeRole.provider} size={15} />
+                      {activeRole.icon && <span aria-hidden>{activeRole.icon}</span>}
+                      <span className="font-medium text-foreground">@{activeRole.name}</span>
+                      <span className="text-muted-foreground">· {roleSummary.providerLabel}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={cn(
+                          'rounded-md border border-border/60 bg-background/85 px-2 py-0.5 text-foreground/90',
+                          roleSummary.modelUnknown && 'font-mono',
+                        )}
+                      >
+                        {t('Model')}: {roleSummary.modelLabel}
+                      </span>
+                      {roleSummary.thinkingLabel && (
+                        <span className="rounded-md border border-border/60 bg-background/85 px-2 py-0.5 text-foreground/90">
+                          {t('Thinking level')}: {roleSummary.thinkingLabel}
+                        </span>
+                      )}
+                      {roleSummary.modeLabel && (
+                        <span
+                          className={cn(
+                            'rounded-md border border-border/60 bg-background/85 px-2 py-0.5',
+                            roleSummary.modeIdEffective && fullAccess(roleSummary.modeIdEffective)
+                              ? 'text-warning'
+                              : 'text-foreground/90',
+                          )}
+                        >
+                          {t('Mode')}: {roleSummary.modeLabel}
+                        </span>
+                      )}
+                      {activeRole.workspace && (
+                        <span
+                          className={cn(
+                            'rounded-md border border-border/60 bg-background/85 px-2 py-0.5',
+                            roleState.workspaceKind === 'shared-writable' ? 'text-warning' : 'text-foreground/90',
+                          )}
+                        >
+                          {t('Workspace')}:{' '}
+                          {activeRole.workspace === 'shared'
+                            ? roleState.roleForcesReadonly
+                              ? t('Shared (read-only)')
+                              : t('Shared workspace')
+                            : t('Isolated')}
+                        </span>
+                      )}
+                      {activeRole.context && (
+                        <span className="rounded-md border border-border/60 bg-background/85 px-2 py-0.5 text-foreground/90">
+                          {t('Context')}: {contextSummary}
+                        </span>
+                      )}
+                      {activeRole.notifyParent !== undefined && (
+                        <span className="rounded-md border border-border/60 bg-background/85 px-2 py-0.5 text-foreground/90">
+                          {t('Delivery')}: {deliverySummary}
+                        </span>
+                      )}
+                    </div>
+                    {roleState.workspaceKind === 'shared-writable' && (
+                      <p className="flex items-center gap-1 text-xs text-warning">
+                        <AlertTriangle className="size-(--icon-xs) shrink-0" />
+                        <span>
+                          {tf(
+                            'This role runs directly in your workspace with {} permissions. Choose Read-only in Adjust to restrict this run.',
+                            roleModeText,
+                          )}
+                        </span>
+                      </p>
+                    )}
+                    {activeRole.description && (
+                      <p className="line-clamp-2 text-xs text-muted-foreground">{activeRole.description}</p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => setAutoRoute((v) => !v)}
+                onClick={() => {
+                  setRoleId('')
+                  setAutoRoute((v) => !v)
+                }}
                 data-testid="delegate-autoroute-toggle"
                 className={cn(
                   'flex h-8 items-center gap-1.5 rounded-full border px-3 text-sm transition-colors',
@@ -353,7 +489,7 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
             )}
           </div>
 
-          {effectiveContextMode === 'attach' && attachments.length > 0 && (
+          {includeAttachments && (
             <div
               className="flex items-start gap-2.5 rounded-xl border bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
               data-testid="delegate-attached-preview"
@@ -423,25 +559,40 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
+                    disabled={roleState.roleForcesReadonly}
                     onClick={() => setIsolation('isolated')}
                     data-testid="delegate-isolation-isolated"
                     className={cn(
-                      'flex flex-col gap-1 rounded-xl border px-3 py-2 text-left transition-colors',
-                      isolation === 'isolated' ? 'border-primary/60 bg-primary/8' : 'border-border hover:bg-(--hl)',
+                      'flex flex-col gap-1 rounded-xl border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50',
+                      roleState.workspaceKind !== 'readonly'
+                        ? roleSharedWritable
+                          ? 'border-warning/60 bg-warning/8'
+                          : 'border-primary/60 bg-primary/8'
+                        : 'border-border hover:bg-(--hl)',
                     )}
                   >
                     <span className="flex items-center gap-1.5 text-sm font-medium text-foreground">
-                      {isGit ? (
+                      {roleSharedWritable ? (
+                        <AlertTriangle className="size-(--icon-sm) text-warning" />
+                      ) : isGit ? (
                         <GitBranch className="size-(--icon-sm) text-primary" />
                       ) : (
                         <FolderOutput className="size-(--icon-sm) text-primary" />
                       )}
-                      {isGit ? t('Isolated worktree') : t('Isolated folder')}
+                      {roleSharedWritable
+                        ? t('Shared workspace')
+                        : isGit
+                          ? t('Isolated worktree')
+                          : t('Isolated folder')}
                     </span>
                     <span className="text-2xs text-muted-foreground">
-                      {isGit
-                        ? t('Edits on a separate branch; apply back when ready')
-                        : t('Writes to a separate output folder; copy files back when ready')}
+                      {roleSharedWritable && activeRole
+                        ? tf('Runs directly in this workspace with @{} ({})', activeRole.name, roleModeText)
+                        : roleState.roleForcesReadonly && activeRole
+                          ? tf('Configured as shared read-only by @{}', activeRole.name)
+                          : isGit
+                            ? t('Edits on a separate branch; apply back when ready')
+                            : t('Writes to a separate output folder; copy files back when ready')}
                     </span>
                   </button>
                   <button
@@ -450,7 +601,9 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
                     data-testid="delegate-isolation-readonly"
                     className={cn(
                       'flex flex-col gap-1 rounded-xl border px-3 py-2 text-left transition-colors',
-                      isolation === 'readonly' ? 'border-primary/60 bg-primary/8' : 'border-border hover:bg-(--hl)',
+                      roleState.workspaceKind === 'readonly'
+                        ? 'border-primary/60 bg-primary/8'
+                        : 'border-border hover:bg-(--hl)',
                     )}
                   >
                     <span className="flex items-center gap-1.5 text-sm font-medium text-foreground">
@@ -470,10 +623,11 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
                       <button
                         key={opt.id}
                         type="button"
+                        disabled={roleState.contextLockedByRole}
                         onClick={() => setContextMode(opt.id)}
                         data-testid={`delegate-context-${opt.id}`}
                         className={cn(
-                          'h-7 rounded-md border px-2.5 text-xs transition-colors',
+                          'h-7 rounded-md border px-2.5 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-65',
                           effectiveContextMode === opt.id
                             ? 'border-primary/60 bg-primary/10 font-medium text-foreground'
                             : 'border-border text-muted-foreground hover:bg-(--hl) hover:text-foreground',
@@ -482,31 +636,45 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
                         {opt.label}
                       </button>
                     ))}
+                    {roleState.contextLockedByRole && activeRole && (
+                      <span className="text-2xs text-muted-foreground">{tf('From @{}', activeRole.name)}</span>
+                    )}
                   </div>
 
-                  <div className="flex items-center rounded-lg border bg-muted/40 p-0.5 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setNotifyParent(true)}
-                      data-testid="delegate-notify-true"
-                      className={cn(
-                        'rounded-md px-2.5 py-1 transition-colors',
-                        notifyParent ? 'bg-background font-medium text-foreground shadow-xs' : 'text-muted-foreground',
-                      )}
-                    >
-                      {t('Return result to main')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setNotifyParent(false)}
-                      data-testid="delegate-notify-false"
-                      className={cn(
-                        'rounded-md px-2.5 py-1 transition-colors',
-                        !notifyParent ? 'bg-background font-medium text-foreground shadow-xs' : 'text-muted-foreground',
-                      )}
-                    >
-                      {t('Pause for my review')}
-                    </button>
+                  <div className="flex items-center gap-1.5">
+                    <div className="flex items-center rounded-lg border bg-muted/40 p-0.5 text-xs">
+                      <button
+                        type="button"
+                        disabled={roleState.notifyLockedByRole}
+                        onClick={() => setNotifyParent(true)}
+                        data-testid="delegate-notify-true"
+                        className={cn(
+                          'rounded-md px-2.5 py-1 transition-colors disabled:cursor-not-allowed disabled:opacity-65',
+                          effectiveNotifyParent
+                            ? 'bg-background font-medium text-foreground shadow-xs'
+                            : 'text-muted-foreground',
+                        )}
+                      >
+                        {t('Return result to main')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={roleState.notifyLockedByRole}
+                        onClick={() => setNotifyParent(false)}
+                        data-testid="delegate-notify-false"
+                        className={cn(
+                          'rounded-md px-2.5 py-1 transition-colors disabled:cursor-not-allowed disabled:opacity-65',
+                          !effectiveNotifyParent
+                            ? 'bg-background font-medium text-foreground shadow-xs'
+                            : 'text-muted-foreground',
+                        )}
+                      >
+                        {t('Pause for my review')}
+                      </button>
+                    </div>
+                    {roleState.notifyLockedByRole && activeRole && (
+                      <span className="text-2xs text-muted-foreground">{tf('From @{}', activeRole.name)}</span>
+                    )}
                   </div>
                 </div>
 
@@ -565,55 +733,44 @@ function DelegateDialogBody({ state }: { state: DelegateDialogState }) {
                   </div>
                 ) : (
                   <div className="flex flex-wrap items-end gap-2.5">
-                    {singleMode && singleModels.length > 0 && (
-                      <div className="flex flex-col gap-1">
-                        <label htmlFor="delegate-model" className="text-xs font-medium text-muted-foreground">
-                          {t('Model')}
-                        </label>
-                        <select
-                          id="delegate-model"
-                          aria-label={t('Model')}
-                          value={modelsByProvider[primaryProvider.id] ?? ''}
-                          onChange={(e) =>
-                            setModelsByProvider((prev) => ({
-                              ...prev,
-                              [primaryProvider.id]: e.target.value || undefined,
-                            }))
-                          }
-                          className="h-8 max-w-[240px] rounded-lg border bg-background px-2.5 text-xs text-foreground outline-none focus:border-primary/60"
-                        >
-                          {singleModels.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    )}
-                    {isolation === 'isolated' && singleMode && singleWorktreeModes.length > 0 && (
-                      <div className="flex flex-col gap-1">
-                        <label htmlFor="delegate-mode" className="text-xs font-medium text-muted-foreground">
-                          {t('Permissions')}
-                        </label>
-                        <select
-                          id="delegate-mode"
-                          aria-label={t('Permissions')}
-                          value={modesByProvider[primaryProvider.id] ?? ''}
-                          onChange={(e) =>
-                            setModesByProvider((prev) => ({
-                              ...prev,
-                              [primaryProvider.id]: e.target.value || undefined,
-                            }))
-                          }
-                          className="h-8 max-w-[210px] rounded-lg border bg-background px-2.5 text-xs text-foreground outline-none focus:border-primary/60"
-                        >
-                          {singleWorktreeModes.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {t(m.label)}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+                    {activeRole && roleSummary ? (
+                      <span className="text-xs text-muted-foreground">
+                        {[
+                          roleSummary.providerLabel,
+                          roleSummary.modelLabel,
+                          roleSummary.thinkingLabel,
+                          roleSummary.modeLabel,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </span>
+                    ) : (
+                      singleMode &&
+                      singleModels.length > 0 && (
+                        <div className="flex flex-col gap-1">
+                          <label htmlFor="delegate-model" className="text-xs font-medium text-muted-foreground">
+                            {t('Model')}
+                          </label>
+                          <select
+                            id="delegate-model"
+                            aria-label={t('Model')}
+                            value={modelsByProvider[primaryProvider.id] ?? ''}
+                            onChange={(e) =>
+                              setModelsByProvider((prev) => ({
+                                ...prev,
+                                [primaryProvider.id]: e.target.value || undefined,
+                              }))
+                            }
+                            className="h-8 max-w-[240px] rounded-lg border bg-background px-2.5 text-xs text-foreground outline-none focus:border-primary/60"
+                          >
+                            {singleModels.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )
                     )}
                   </div>
                 )}

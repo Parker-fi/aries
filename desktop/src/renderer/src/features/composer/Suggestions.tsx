@@ -1,4 +1,4 @@
-import type { EditorState } from '@codemirror/state'
+import { EditorSelection, type EditorState } from '@codemirror/state'
 import { ArrowLeft, Bot, Check, ChevronRight, FileText, Folder } from 'lucide-react'
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { t } from '@/i18n'
@@ -7,13 +7,15 @@ import { useApp } from '@/store/app'
 import { filterCommands, relativeTo, type SlashCommand, uniqueBy } from '@aries/core/conversation'
 import {
   filterMentionableProviders,
+  mentionableRoles,
   mentionableConversations,
   modelMentionPath,
   modelShortLabel,
   orderedModelsOf,
   parseModelMentionPath,
 } from '@aries/core/mentions'
-import { type Model, providerFamily } from '@aries/core/model'
+import { type Model, type Provider, providerFamily } from '@aries/core/model'
+import { describeRolePermissions, findShortcutRole } from '@aries/core/orchestration'
 import { commandsKey, loadCommands, suggestFiles, useConversation } from '../conversation/store'
 import {
   beforeCaret,
@@ -28,7 +30,13 @@ import {
 import { onComposerSelectionChange, triggerKeyOf } from './editor'
 import { Mark } from './marks'
 import { recalling } from './recall'
-import { hidden, hint, ORCHESTRATION_SLASH_COMMANDS } from '@aries/core/slash'
+import {
+  hidden,
+  hint,
+  ORCHESTRATION_SLASH_COMMANDS,
+  REVIEW_SLASH_COMMAND,
+  supportsAriesReview,
+} from '@aries/core/slash'
 
 export interface SuggestContext {
   key: string
@@ -39,7 +47,8 @@ export interface SuggestContext {
 
 interface Row {
   id: string
-  group?: 'model' | 'context'
+  group?: 'role' | 'model' | 'context'
+  emoji?: string
   section?: string
   prefix?: string
   folder?: boolean
@@ -50,7 +59,7 @@ interface Row {
   argHint?: string
   detail: string
   code: boolean
-  pick: { kind: 'slash'; insert: string } | { kind: 'mention'; path: string; dir: boolean }
+  pick: { kind: 'role' | 'slash'; insert: string } | { kind: 'mention'; path: string; dir: boolean }
 }
 
 const ROWS = 8
@@ -67,16 +76,38 @@ function pluginName(space: string, commands: SlashCommand[]): string {
 }
 
 export function slashRows(
-  commands: SlashCommand[],
+  commands: SlashCommand[] | undefined,
   query: string,
   provider?: string,
   includeOrchestration = false,
+  providers?: readonly Provider[],
 ): Row[] {
+  const list = commands ?? []
+  const shortcutDetail = (shortcut: 'btw' | 'review', fallback: string): string => {
+    if (!providers) return t(fallback)
+    const found = findShortcutRole(providers, shortcut)
+    if (found.status !== 'ready') return t(fallback)
+    const perm = describeRolePermissions(found.role, found.provider)
+    return `@${found.role.name} · ${found.provider.label} · ${t(perm.modeLabel)}`
+  }
   const builtin: SlashCommand[] = includeOrchestration
-    ? ORCHESTRATION_SLASH_COMMANDS.map((c) => ({ ...c, description: t(c.description) }))
+    ? [
+        ...ORCHESTRATION_SLASH_COMMANDS.map((c) => ({
+          ...c,
+          description: c.name === 'btw' ? shortcutDetail('btw', c.description) : t(c.description),
+        })),
+        ...(supportsAriesReview(provider, commands)
+          ? [
+              {
+                ...REVIEW_SLASH_COMMAND,
+                description: shortcutDetail('review', REVIEW_SLASH_COMMAND.description),
+              },
+            ]
+          : []),
+      ]
     : []
   const seen = new Set<string>()
-  const all = [...builtin, ...commands].filter((c) => !hidden(c.name) && !seen.has(c.name) && !!seen.add(c.name))
+  const all = [...builtin, ...list].filter((c) => !hidden(c.name) && !seen.has(c.name) && !!seen.add(c.name))
   const space = (c: SlashCommand): string | null => (c.name.includes(':') ? c.name.slice(0, c.name.indexOf(':')) : null)
   const plugins = new Map<string, SlashCommand[]>()
   for (const c of all) {
@@ -88,7 +119,7 @@ export function slashRows(
   }
   const row = (c: SlashCommand, section: string): Row => {
     const ns = space(c)
-    const h = hint(c.name, provider)
+    const h = hint(c.name, provider, commands)
     const about = ns ? c.description.replace(/^\([^)]+\)\s*/, '') : c.description
     const detail = h ? (about ? `${about} · ${t(h)}` : t(h)) : about
     return {
@@ -136,6 +167,22 @@ export function slashRows(
     .map((c, i) => ({ c, i, at: order.get(sectionOf(c)) ?? 0 }))
     .sort((a, b) => a.at - b.at || a.i - b.i)
     .map(({ c }) => row(c, sectionOf(c)))
+}
+
+export function pickInsertSpec(state: EditorState, pick: { kind: 'role' | 'slash'; insert: string }) {
+  const at = beforeCaret(state)
+  const tr = at ? triggerOf(at.before) : null
+  if (pick.kind === 'role') {
+    if (!at || tr?.kind !== 'mention') return {}
+    const from = at.head - tr.query.length - 1
+    return {
+      changes: { from, to: at.head, insert: pick.insert },
+      selection: EditorSelection.cursor(from + pick.insert.length),
+      scrollIntoView: true,
+    }
+  }
+  if (!at || tr?.kind !== 'slash') return {}
+  return slashSpec(at.head, tr.query, pick.insert)
 }
 
 type MenuKey = 'down' | 'up' | 'left' | 'right' | 'pick' | 'close'
@@ -292,15 +339,26 @@ function ActiveSuggestions({
     if (!triggerKind) return []
     if (triggerKind === 'slash') {
       const live = !!ctx.agentId
-      if (!Array.isArray(commands) && !live) return []
-      const list = Array.isArray(commands) ? commands : []
+      const loaded = Array.isArray(commands) ? commands : undefined
+      if (!loaded && !live) return []
       return slashRows(
-        triggerStart ? list : list.filter((c) => c.skill),
+        loaded ? (triggerStart ? loaded : loaded.filter((c) => c.skill)) : undefined,
         triggerQuery,
         ctx.provider ? providerFamily(ctx.provider, providers) : undefined,
         live && triggerStart,
+        providers,
       )
     }
+    const roles = mentionableRoles(providers, triggerQuery).map(({ role, provider }): Row => ({
+      id: 'role:' + role.id,
+      group: 'role',
+      emoji: role.icon,
+      icon: 'bot',
+      label: '@' + role.name,
+      detail: role.description || provider.label,
+      code: false,
+      pick: { kind: 'role', insert: '@' + role.name + ' ' },
+    }))
     const providerRows: Row[] = filterMentionableProviders(providers, ctx.provider, triggerQuery).map((mp): Row => {
       const firstModel = mp.models[0]
       return {
@@ -332,7 +390,7 @@ function ActiveSuggestions({
         pick: { kind: 'mention', path: `${CONVERSATION}${a.id}`, dir: false },
       }
     })
-    const out = [...providerRows, ...found]
+    const out = [...roles, ...providerRows, ...found]
     if (ctx.cwd && files && files.cwd === ctx.cwd) {
       for (const e of files.entries.slice(0, Math.max(0, 10 - out.length))) {
         const rel = relativeTo(e.path, ctx.cwd)
@@ -379,7 +437,7 @@ function ActiveSuggestions({
     apply((s: EditorState) => {
       const at = beforeCaret(s)
       const tr = at ? triggerOf(at.before) : null
-      if (!at || !tr) return {}
+      if (!at || tr?.kind !== 'mention') return {}
       const from = at.head - tr.query.length - 1
       return insertMentionSpec(from, at.head, path, dir)
     })
@@ -388,14 +446,9 @@ function ActiveSuggestions({
   const choose = (i: number) => {
     const row = rows[i]
     if (!row) return
-    if (row.pick.kind === 'slash') {
-      const insert = row.pick.insert
-      apply((s: EditorState) => {
-        const at = beforeCaret(s)
-        const tr = at ? triggerOf(at.before) : null
-        if (!at || tr?.kind !== 'slash') return {}
-        return slashSpec(at.head, tr.query, insert)
-      })
+    if ('insert' in row.pick) {
+      const pick = row.pick
+      apply((s: EditorState) => pickInsertSpec(s, pick))
       return
     }
     insertPath(row.pick.path, row.pick.dir)
@@ -679,7 +732,11 @@ function Panel({
                     isSelected ? 'bg-accent/70' : 'hover:bg-accent/70',
                   )}
                 >
-                  {row.providerMark ? (
+                  {row.emoji ? (
+                    <span className="shrink-0 text-base" aria-hidden>
+                      {row.emoji}
+                    </span>
+                  ) : row.providerMark ? (
                     <Mark provider={row.providerMark} size={18} />
                   ) : row.icon === 'bot' ? (
                     <Bot className="size-(--icon-md) shrink-0 text-muted-foreground" />
@@ -699,7 +756,7 @@ function Panel({
                     <span
                       className={cn(
                         'truncate text-sm text-muted-foreground',
-                        row.code ? 'min-w-0 flex-1' : 'ml-2 shrink-0',
+                        row.code ? 'min-w-0 flex-1' : row.group === 'role' ? 'ml-2 min-w-0' : 'ml-2 shrink-0',
                       )}
                     >
                       {row.detail}

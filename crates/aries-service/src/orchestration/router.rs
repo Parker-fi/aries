@@ -112,6 +112,9 @@ pub(crate) fn list_targets(config: &Value) -> Value {
                 "models": models,
                 "capabilities": e["capabilities"],
             });
+            if e["roles"].is_array() {
+                item["roles"] = e["roles"].clone();
+            }
             if let Some(note) = e["orchestrationNote"].as_str().filter(|s| !s.is_empty()) {
                 item["note"] = json!(note);
             }
@@ -141,20 +144,7 @@ pub(super) fn pick_entry_model(entry: &Value, wanted: Option<&str>) -> Option<St
         }
         return Some(w.to_owned());
     }
-    models
-        .and_then(|list| {
-            list.iter()
-                .find(|m| m["isDefault"] == true)
-                .or_else(|| list.first())
-        })
-        .and_then(|m| m["id"].as_str())
-        .or_else(|| {
-            entry["defaultModel"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .map(str::to_owned)
+    crate::provider::default_model(&entry["models"], entry).map(str::to_owned)
 }
 
 pub(super) fn provider_display_label(entry: &Value, prov: &str) -> String {
