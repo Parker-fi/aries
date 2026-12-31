@@ -993,7 +993,12 @@ fn append_stamps_at_on_tool_call_and_assistant_message_but_not_reasoning() {
     )
     .unwrap();
 
-    let items: Vec<Value> = host.timeline("ag_at").unwrap().items().cloned().collect();
+    let items: Vec<Value> = host
+        .timeline("ag_at")
+        .unwrap()
+        .resident_items()
+        .cloned()
+        .collect();
     assert_eq!(items.len(), 4);
 
     let tool_at = items[0]["at"].as_str().expect("tool_call must carry at");
@@ -2873,4 +2878,286 @@ async fn pictures_rpcs_fallback_storage_clear_and_lens_boundaries() {
         }),
     );
     assert!(allowed_lent.is_ok());
+}
+
+fn host_with_codex_rollout(home: &std::path::Path) -> (Shared, PathBuf) {
+    let mut state = State::default();
+    state.agents.insert(
+        "test".into(),
+        json!({"id":"test","provider":"codex","status":"idle","persistence":{"sessionId":"cold"},"updatedAt":"2026-06-01T00:00:00Z"}),
+    );
+    let root = home.join("sessions");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        json!({"providers":{"codex":{"env":{"CODEX_HOME":home}}}}).to_string(),
+    )
+    .unwrap();
+    let path = root.join("rollout-test-cold.jsonl");
+    let shared = Rc::new(RefCell::new(Host::new(home.to_owned(), state).unwrap()));
+    (shared, path)
+}
+
+fn completed_line(item: Value) -> String {
+    format!(
+        "{}\n",
+        json!({"type":"event_msg","timestamp":"2026-06-02T00:00:00Z","payload":{"type":"item_completed","item":item}})
+    )
+}
+
+#[tokio::test]
+async fn concurrent_cold_opens_and_incremental_refresh_preserve_each_row_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, path) = host_with_codex_rollout(dir.path());
+    let mut log = completed_line(json!({"type":"UserMessage","id":"one","content":["start"]}));
+    std::fs::write(&path, &log).unwrap();
+    let (a, b) = tokio::join!(
+        timeline_load::warm(&shared, "test", false),
+        timeline_load::warm(&shared, "test", false)
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(shared.borrow().state.agents["test"]["readTo"], log.len());
+    assert_eq!(shared.borrow().storage.timelines["test"].seq(), 1);
+    shared.borrow_mut().state.agents.get_mut("test").unwrap()["readTo"] = Value::Null;
+    log.push_str(&completed_line(
+        json!({"type":"UserMessage","id":"two","content":["again"]}),
+    ));
+    for n in 0..515 {
+        log.push_str(&completed_line(json!({"type":"CommandExecution","id":n.to_string(),"command":"echo","aggregated_output":"ok"})));
+    }
+    log.push_str(&completed_line(
+        json!({"type":"AgentMessage","content":["done"]}),
+    ));
+    std::fs::write(&path, format!("{log}{{\"partial\":")).unwrap();
+    let (a, b) = tokio::join!(
+        history_sync::follow(&shared, "test"),
+        history_sync::follow(&shared, "test")
+    );
+    a.unwrap();
+    b.unwrap();
+    let mut host = shared.borrow_mut();
+    assert_eq!(host.state.agents["test"]["readTo"], log.len());
+    assert_eq!(host.storage.timelines["test"].seq(), 518);
+    assert_eq!(host.storage.timelines["test"].last_reply(), Some("done"));
+    log.push_str(&completed_line(
+        json!({"type":"AgentMessage","content":["more"]}),
+    ));
+    std::fs::write(&path, &log).unwrap();
+    host.catch_up("test").unwrap();
+    assert_eq!(host.state.agents["test"]["readTo"], log.len());
+    host.evict_over_budget("", 0);
+    assert_eq!(host.timeline("test").unwrap().seq(), 519);
+    assert_eq!(
+        host.timeline("test").unwrap().last_reply(),
+        Some("done\n\nmore")
+    );
+    assert_eq!(
+        host.timeline("test").unwrap().call("513").unwrap()["detail"]["output"],
+        "ok"
+    );
+}
+
+#[tokio::test]
+async fn stale_cold_import_cannot_overwrite_a_replaced_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, path) = host_with_codex_rollout(dir.path());
+    std::fs::write(
+        &path,
+        completed_line(json!({"type":"UserMessage","id":"one","content":["start"]})),
+    )
+    .unwrap();
+    let replace = async {
+        shared.borrow_mut().state.agents.get_mut("test").unwrap()["persistence"]["sessionId"] =
+            json!("new");
+    };
+    let (opened, _) = tokio::join!(biased; timeline_load::warm(&shared,"test",false),replace);
+    opened.unwrap();
+    let host = shared.borrow();
+    assert!(!host.storage.timelines.contains_key("test"));
+    assert!(!dir.path().join("timelines/test.jsonl").exists());
+}
+
+#[test]
+fn idle_byte_budget_evicts_the_oldest_unwatched_timeline_below_the_count_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::new(dir.path().to_owned(), State::default()).unwrap();
+    for id in ["watched", "older", "newer"] {
+        host.state
+            .agents
+            .insert(id.into(), json!({"id":id,"status":"idle"}));
+        host.timeline(id)
+            .unwrap()
+            .push(&json!({"type":"assistant_message","text":"x".repeat(8192)}));
+    }
+    host.watch_agents(&["watched".to_owned()]);
+    let budget = host.storage.timelines["newer"].estimated_bytes();
+    host.evict_over_budget("", budget);
+    assert!(host.storage.timelines.contains_key("watched"));
+    assert!(host.storage.timelines.contains_key("newer"));
+    assert!(!host.storage.timelines.contains_key("older"));
+    assert_eq!(
+        host.timeline("older").unwrap().last_reply().unwrap().len(),
+        8192
+    );
+}
+
+#[test]
+fn compacting_a_cold_log_advances_the_disk_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, _) = host_with_codex_rollout(dir.path());
+    let path = dir.path().join("timelines/test.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let body = (1..=70).map(|n| format!("{}\n",json!({"s":1,"e":n,"i":{"type":"tool_call","name":"shell","callId":"one","status":"completed","detail":{"type":"shell","output":n.to_string()}}}))).collect::<String>();
+    std::fs::write(&path, &body).unwrap();
+    let mut host = shared.borrow_mut();
+    let timeline = host.timeline("test").unwrap();
+    assert_eq!(timeline.call("one").unwrap()["detail"]["output"], "70");
+    assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+    let disk = host.storage.io_lock.lock().unwrap();
+    assert!(disk.effective_timeline_gen(&path) > 0);
+    assert_eq!(
+        disk.effective_timeline_gen(&path),
+        host.storage.timeline_io_gen.get()
+    );
+}
+
+#[tokio::test]
+async fn cold_loads_wait_for_the_same_agent_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, _) = host_with_codex_rollout(dir.path());
+    let queue = shared.borrow_mut().storage.load_queue("busy");
+    let _held = queue.lock().await;
+    shared
+        .borrow_mut()
+        .state
+        .agents
+        .insert("busy".into(), json!({"id":"busy","status":"idle"}));
+    let busy = timeline_load::warm(&shared, "busy", false);
+    tokio::pin!(busy);
+    let loaded = tokio::select! {
+        biased;
+        _ = &mut busy => false,
+        result = timeline_load::warm(&shared,"test",false) => result.is_ok(),
+    };
+    assert!(loaded);
+    assert!(!shared.borrow().storage.timelines.contains_key("busy"));
+}
+
+#[tokio::test]
+async fn unchanged_archive_is_skipped_and_changed_frames_resume_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, path) = host_with_codex_rollout(dir.path());
+    let path = path.with_extension("jsonl.ZST");
+    let first = completed_line(json!({"type":"UserMessage","id":"one","content":["first"]}));
+    let answer = completed_line(json!({"type":"AgentMessage","content":["answer"]}));
+    let start = format!("{first}{answer}");
+    let mut archive = zstd::encode_all(start.as_bytes(), 1).unwrap();
+    std::fs::write(&path, &archive).unwrap();
+    timeline_load::warm(&shared, "test", false).await.unwrap();
+    let state = State::load(dir.path()).unwrap();
+    assert_eq!(state.agents["test"]["readTo"], start.len());
+    assert!(state.agents["test"]["readArchive"].is_string());
+    drop(shared);
+    let shared = Rc::new(RefCell::new(
+        Host::new(dir.path().to_owned(), state).unwrap(),
+    ));
+    timeline_load::warm(&shared, "test", false).await.unwrap();
+    let revision = shared.borrow().state.agents["test"]["readArchive"].clone();
+    let unchanged = shared.borrow().storage.persist_dirty_gen.get();
+    history_sync::follow_updates(&shared, "test", true)
+        .await
+        .unwrap();
+    shared.borrow_mut().catch_up("test").unwrap();
+    assert_eq!(shared.borrow().storage.persist_dirty_gen.get(), unchanged);
+    let extension = completed_line(json!({"type":"AgentMessage","content":["continued"]}));
+    archive.extend(zstd::encode_all(extension.as_bytes(), 1).unwrap());
+    std::fs::write(&path, archive).unwrap();
+    history_sync::follow_updates(&shared, "test", true)
+        .await
+        .unwrap();
+    history_sync::follow(&shared, "test").await.unwrap();
+    let host = shared.borrow();
+    assert_eq!(
+        host.state.agents["test"]["readTo"],
+        start.len() + extension.len()
+    );
+    assert_ne!(host.state.agents["test"]["readArchive"], revision);
+    assert_eq!(
+        host.storage.timelines["test"].last_reply(),
+        Some("answer\n\ncontinued")
+    );
+    assert_eq!(host.storage.timelines["test"].seq(), 3);
+}
+
+#[test]
+fn delayed_compaction_cannot_replace_a_log_with_a_newer_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, _) = host_with_codex_rollout(dir.path());
+    let path = dir.path().join("timelines/test.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let line = json!({"s":1,"e":1,"i":{"type":"user_message","messageId":"u","text":"first"}});
+    let original = format!("{line}\n").repeat(70);
+    std::fs::write(&path, &original).unwrap();
+    let prepared = crate::timeline::StagedLog::open(&path, false).unwrap();
+    assert!(prepared.replaces_log());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let mut host = shared.borrow_mut();
+    host.timeline("test")
+        .unwrap()
+        .push(&json!({"type":"assistant_message","text":"newer"}));
+    host.evict_over_budget("", 0);
+    let before = std::fs::read(&path).unwrap();
+    assert!(host.publish_staged(prepared, 0).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(host.timeline("test").unwrap().last_reply(), Some("newer"));
+}
+
+#[tokio::test]
+async fn history_jobs_read_deferred_calls_and_dirty_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, _) = host_with_codex_rollout(dir.path());
+    let saved = dir.path().join("saved.pdf");
+    let unsaved = dir.path().join("pending.pdf");
+    std::fs::write(&saved, "ok").unwrap();
+    std::fs::write(&unsaved, "ok").unwrap();
+    let command = format!("echo {} {}", saved.display(), "a".repeat(3000));
+    {
+        let mut host = shared.borrow_mut();
+        host.state.agents.get_mut("test").unwrap()["cwd"] = json!(dir.path());
+        let log = host.timeline("test").unwrap();
+        log.push(&json!({"type":"tool_call","callId":"a","name":"shell","status":"completed","detail":{"type":"shell","command":command,"output":"done"}}));
+        log.save().unwrap();
+        log.push(&json!({"type":"assistant_message","text":unsaved}));
+    }
+    let tool = rpc::slow(
+        &shared,
+        &json!({"type":"agent.tool_call.get.request","agentId":"test","callId":"a"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        tool["message"]["payload"]["item"]["detail"]["command"],
+        command
+    );
+    let fork = rpc::slow(
+        &shared,
+        &json!({"type":"agent.fork_context.request","agentId":"test"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let body = std::fs::read_to_string(
+        fork["message"]["payload"]["attachment"]["path"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(body.contains(&command));
+    assert!(body.contains("pending.pdf"));
+    let artifacts = artifacts_request_async(&shared, &json!({"agentId":"test"}))
+        .await
+        .unwrap();
+    assert_eq!(artifacts["artifacts"].as_array().unwrap().len(), 2);
 }

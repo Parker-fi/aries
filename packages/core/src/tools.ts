@@ -1,4 +1,5 @@
 import { computerTool, computerVerb } from './computer'
+import { isCut } from './conversation'
 import { isDockedSubagentTool, targetShown } from './fold'
 import { t } from './i18n'
 import type { Agent } from './model'
@@ -62,6 +63,8 @@ const INTERNAL_DETAIL_KEYS = new Set([
   'peer',
   'subagentIds',
   'outputCut',
+  'commandCut',
+  'inputCut',
 ])
 
 function extractMcpTextBlocks(value: unknown): string | undefined {
@@ -122,7 +125,7 @@ export function genericToolDetailPanels(tool: Tool): ToolDetailPanel[] {
 }
 
 export function hasBody(tool: Tool): boolean {
-  if (tool.error !== undefined) return true
+  if (tool.error !== undefined || isCut(tool)) return true
   if (!KNOWN_DETAIL_TYPES.has(tool.detailType)) {
     return genericToolDetailPanels(tool).length > 0
   }
