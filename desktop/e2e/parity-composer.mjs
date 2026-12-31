@@ -175,6 +175,9 @@ for (const lang of langs) {
       await page.getByRole('button', { name: L('Send as') }).click()
       await page.getByRole('menuitem').first().waitFor()
       await shot('send-as')
+      const interruptItem = page.getByRole('menuitem', { name: new RegExp(L('Stop this turn and send')) })
+      const interruptLines = (await interruptItem.innerText()).split('\n').map((line) => line.trim())
+      expect(interruptLines.includes('⌘⏎'), `the menu shows the interrupt shortcut: ${interruptLines.join(' | ')}`)
       await page.getByRole('menuitem', { name: new RegExp(L('After this turn ends')) }).click()
       await page.locator('[data-testid=queue]').waitFor()
       await box().click()
@@ -265,6 +268,28 @@ for (const lang of langs) {
       await page.waitForTimeout(400)
       await shot('taken-back')
       await clear()
+    })
+
+    await step('Command-Return stops the turn and sends at once', async () => {
+      await box().click()
+      await page.keyboard.type('Keep at it for a while.')
+      await page.keyboard.press('Enter')
+      const timeline = page.getByTestId('timeline')
+      await timeline.getByText('sleep 30 && ls -la').last().waitFor({ timeout: 60_000 })
+      await box().click()
+      await page.keyboard.type('Answer now instead')
+      await page.keyboard.press('Meta+Enter')
+      await timeline.getByText('Answer now instead').last().waitFor({ timeout: 10_000 })
+      expect((await page.locator('[data-testid=queue]').count()) === 0, 'sent, not queued')
+      expect(!(await text()), 'the box is empty once sent')
+      await page.waitForFunction(
+        (idle) =>
+          document.querySelector('[role=textbox][data-testid=composer]')?.getAttribute('aria-placeholder') === idle,
+        L('Message the agent…'),
+        { timeout: 15_000 },
+      )
+      await page.waitForTimeout(400)
+      await shot('interrupted')
     })
 
     await step('another conversation mentioned, and commands Aries does', async () => {

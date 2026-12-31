@@ -28,7 +28,7 @@ import { removeAttachment, useConversation } from '../conversation/store'
 import type { Queued } from '@aries/core/conversation'
 import { ImageViewer, PictureHover } from '../conversation/Attachments'
 import { useComposerUi } from './attach'
-import { editQueued, steerQueued, unqueue } from './actions'
+import { editQueued, invertedBehavior, steerQueued, unqueue } from './actions'
 import { chipName, segments } from './doc'
 
 const NO_QUEUE: Queued[] = []
@@ -170,6 +170,13 @@ const WORDS: Record<SendBehavior, [string, string]> = {
   queue: ['Queue', 'After this turn ends'],
 }
 
+function sendKeys(behavior: SendBehavior, now: SendBehavior): string | undefined {
+  if (behavior === now) return '⏎'
+  if (behavior === invertedBehavior(now)) return '⇧⌘⏎'
+  if (behavior === 'interrupt') return '⌘⏎'
+  return undefined
+}
+
 export function SendAs({ onSend }: { onSend: (behavior: SendBehavior) => void }) {
   const now = useSettings((s) => s.sendBehavior)
   useZh()
@@ -192,7 +199,8 @@ export function SendAs({ onSend }: { onSend: (behavior: SendBehavior) => void })
               <span className="text-base">{t(WORDS[b][0])}</span>
               <span className="text-xs text-muted-foreground">{t(WORDS[b][1])}</span>
             </span>
-            {b === now && <Check className="size-(--icon-md)" />}
+            <span className="text-xs tracking-widest text-muted-foreground/70">{sendKeys(b, now)}</span>
+            <Check className={cn('size-(--icon-md)', b !== now && 'invisible')} />
           </DropdownMenuItem>
         ))}
       </DropdownMenuContent>

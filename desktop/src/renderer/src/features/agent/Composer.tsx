@@ -122,7 +122,7 @@ export function Composer({
 
   const latest = useRef({
     submit: () => {},
-    submitOther: () => {},
+    submitAs: (_how: 'inverted' | 'interrupt') => {},
     sendQueued: (): boolean => false,
     escape: (): boolean => false,
     menu: suggest.menu,
@@ -135,11 +135,11 @@ export function Composer({
       if (!o || busy) return
       send(o, onSubmit)
     },
-    submitOther: () => {
+    submitAs: (how) => {
       const o = message()
       if (!o || busy) return
       if (!running || !onSubmitAs) return latest.current.submit()
-      send(o, (m) => onSubmitAs(m, 'inverted'))
+      send(o, (m) => onSubmitAs(m, how))
     },
     sendQueued: () => onSendQueued?.() ?? false,
     escape: () => cancelDictation() || (onEscape?.() ?? false),
@@ -174,7 +174,7 @@ export function Composer({
     const unbind = bindView(key, view)
     const unhandle = setHandlers(key, {
       submit: () => latest.current.submit(),
-      submitOther: () => latest.current.submitOther(),
+      submitAs: (how) => latest.current.submitAs(how),
       sendQueued: () => latest.current.sendQueued(),
       escape: () => latest.current.escape(),
       menu: (k) => latest.current.menu(k),
