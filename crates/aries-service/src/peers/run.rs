@@ -37,7 +37,6 @@ pub(crate) struct Start {
     pub(crate) thinking: Option<String>,
     pub(crate) mode: String,
     pub(crate) intro: Option<String>,
-    pub(crate) kept: bool,
 }
 
 struct Prompt {
@@ -108,7 +107,6 @@ pub(crate) fn start(shared: &Shared, start: Start, emit: Emit) -> mpsc::Unbounde
         shared: shared.clone(),
         want: Want {
             read_only: start.record["readOnly"] == true,
-            kept: start.kept,
             provider: start.record["provider"]
                 .as_str()
                 .unwrap_or(FAMILY)

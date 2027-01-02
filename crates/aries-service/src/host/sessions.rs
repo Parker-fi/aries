@@ -575,7 +575,6 @@ fn peer_session(
         thinking: field("thinkingOptionId"),
         mode: provider::mode(crate::peers::FAMILY, agent["currentModeId"].as_str()),
         intro: field("workerInstructions"),
-        kept: agent.pointer("/lineage/visibility").and_then(Value::as_str) == Some("supervised"),
     };
     let generation = host.sessions.next_generation();
     let (heard, agent) = (shared.clone(), agent_id.to_owned());

@@ -21,7 +21,6 @@ fn want(mode: &str, read_only: bool) -> Want {
         worker: "w1".into(),
         folder: "/web".into(),
         read_only,
-        kept: true,
         provider: "claude".into(),
         model: None,
         thinking: None,

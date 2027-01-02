@@ -221,12 +221,7 @@ class Broker {
       case 'open': {
         const [folder, id] = [str(call.folder), str(call.worker)]
         if (!folder || !id) throw new Error('The folder is missing')
-        return lender.openFor(
-          host,
-          folder,
-          { id, home: this.home, readOnly: call.readOnly !== false, ...(call.kept === false ? { kept: false } : {}) },
-          place,
-        )
+        return lender.openFor(host, folder, { id, home: this.home, readOnly: call.readOnly !== false }, place)
       }
       case 'unasked':
       case 'close': {

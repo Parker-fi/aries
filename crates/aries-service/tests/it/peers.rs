@@ -948,7 +948,6 @@ async fn a_main_conversation_hands_off_in_place_to_a_paired_computer_and_back_to
     let opened = world.desktop.calls("open");
     assert_eq!(opened.len(), 1, "{opened:?}");
     assert_eq!(opened[0]["readOnly"], false);
-    assert_eq!(opened[0]["kept"], false);
 
     // Remote prompt must carry the handoff brief once without duplicating `history()`.
     let there_prompts = world.there.prompts();

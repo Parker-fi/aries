@@ -114,8 +114,6 @@ it('lends for the service here, and only to a computer still paired', async () =
   expect(lender.openFor.mock.lastCall?.slice(0, 3)).toEqual(['mini', '/web', { id: 'w1', home: HOME, readOnly: true }])
   await call({ ...open, readOnly: false, place: 'p1' })
   expect(lender.openFor.mock.lastCall?.slice(2)).toEqual([{ id: 'w1', home: HOME, readOnly: false }, 'p1'])
-  await call({ ...open, readOnly: false, kept: false, place: 'p1' })
-  expect(lender.openFor.mock.lastCall?.slice(2)).toEqual([{ id: 'w1', home: HOME, readOnly: false, kept: false }, 'p1'])
   lender.openFor.mockRejectedValueOnce(new Error('It is asleep'))
   expect((await call(open)).error).toBe('It is asleep')
 
