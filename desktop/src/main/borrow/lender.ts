@@ -37,6 +37,7 @@ export interface LentTo {
   home: string
   cwd: string
   readOnly: boolean
+  kept?: boolean
 }
 
 const NO = 'The user did not allow it. Do not try it another way: say what you need it for, or go on without it.'
@@ -54,7 +55,9 @@ const OUTSIDE_HINT = 'With outside: true a command runs as the user, not kept to
 function workerOf(v: unknown): LentTo | null {
   if (!isObject(v)) return null
   const [id, home, cwd] = [str(v.id), str(v.home), str(v.cwd)]
-  return id && home && cwd ? { id, home, cwd, readOnly: v.readOnly !== false } : null
+  return id && home && cwd
+    ? { id, home, cwd, readOnly: v.readOnly !== false, ...(v.kept === false ? { kept: false } : {}) }
+    : null
 }
 
 export class Lender {
@@ -99,7 +102,13 @@ export class Lender {
     place?: string,
   ): Promise<{ place: string; cwd: string }> {
     const had = this.lent.find((l) => l.id === place && l.host === host && l.worker?.id === to.id)
-    if (had?.worker && had.path === path && had.worker.home === to.home && had.worker.readOnly === to.readOnly) {
+    if (
+      had?.worker &&
+      had.path === path &&
+      had.worker.home === to.home &&
+      had.worker.readOnly === to.readOnly &&
+      (had.worker.kept !== false) === (to.kept !== false)
+    ) {
       const link = this.link(host)
       await link.serve()
       if (link.serves(had.id)) return { place: had.id, cwd: had.worker.cwd }
@@ -257,7 +266,7 @@ export class Lender {
         const trusted = this.options.trusted(host)
         if (args.outside === true && readOnly) throw new Refused(READ_ONLY)
         if (args.outside === true && !trusted) throw new Refused(NOT_TRUSTED)
-        const kept = !unasked || !!lent.worker
+        const kept = !unasked || (!!lent.worker && lent.worker.kept !== false)
         if (trusted && (!kept || args.outside === true)) {
           if (kept) {
             const all = { network: true, secrets: true, signIn: false, outside: true }

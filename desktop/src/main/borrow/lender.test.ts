@@ -197,3 +197,23 @@ it.skipIf(process.platform === 'win32')('changes nothing in a folder lent only t
   await vi.waitFor(() => expect(again.list()[0].connected).toBe(true))
   await refused('folder_write', { path: 'a.txt', content: 'a' })
 })
+
+it.skipIf(process.platform === 'win32')(
+  'lets a main conversation opened with kept=false run freely on a trusted computer',
+  async () => {
+    const ask = vi.fn<LenderOptions['ask']>(async () => 'no')
+    const own = lender(ask)
+    trusted = true
+    const web = join(base, 'web')
+    writeFileSync(join(base, 'beside.txt'), 'out of the folder\n')
+    await own.openFor('mini', web, { id: 'main-1', home: '/home/.aries', readOnly: false, kept: false })
+    own.setUnasked(ID, 'a1', true)
+    const out = await call('a1', 'folder_run', { command: 'cat ../beside.txt' })
+    expect(String(out.text)).toContain('out of the folder')
+    expect(ask).not.toHaveBeenCalled()
+
+    trusted = false
+    const denied = await call('a1', 'folder_run', { command: 'cat ../beside.txt', outside: true })
+    expect(String(denied.error)).toContain('trusts fully')
+  },
+)

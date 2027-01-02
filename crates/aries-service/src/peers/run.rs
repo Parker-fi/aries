@@ -37,6 +37,7 @@ pub(crate) struct Start {
     pub(crate) thinking: Option<String>,
     pub(crate) mode: String,
     pub(crate) intro: Option<String>,
+    pub(crate) kept: bool,
 }
 
 struct Prompt {
@@ -107,6 +108,7 @@ pub(crate) fn start(shared: &Shared, start: Start, emit: Emit) -> mpsc::Unbounde
         shared: shared.clone(),
         want: Want {
             read_only: start.record["readOnly"] == true,
+            kept: start.kept,
             provider: start.record["provider"]
                 .as_str()
                 .unwrap_or(FAMILY)
@@ -487,16 +489,20 @@ impl Worker {
         for row in rows {
             self.missed(row, seen.seq);
         }
-        if self.cursor.as_ref().is_some_and(|cursor| cursor.seq == 0) {
-            let past = history(&self.shared, &self.want.worker);
-            if let Some(prompt) = self.prompts.front_mut().filter(|prompt| !prompt.introduced) {
-                prompt.introduced = true;
-                prompt.text = [self.intro.as_deref(), past.as_deref(), Some(&prompt.text)]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-            }
+        if self.cursor.as_ref().is_some_and(|cursor| cursor.seq == 0)
+            && let Some(prompt) = self.prompts.front_mut().filter(|prompt| !prompt.introduced)
+        {
+            prompt.introduced = true;
+            let has_handoff = prompt.text.starts_with("[In-place handoff from ")
+                || prompt.text.starts_with("[Handoff context from ");
+            let past = (!has_handoff)
+                .then(|| history(&self.shared, &self.want.worker))
+                .flatten();
+            prompt.text = [self.intro.as_deref(), past.as_deref(), Some(&prompt.text)]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n\n");
         }
         self.note(&agent);
         self.sync_asks(&agent);
